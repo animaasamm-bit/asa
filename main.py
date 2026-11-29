@@ -21,7 +21,7 @@ from db import Database
 from emoji import EMO, parse_emoji_map
 from ui import (B, BACKUP_DIR, BACKUP_RETENTION, CONTACT_URL, DATABASE_URL, EMOJI_MAP, EMOJI_SET,
                 ADMIN_IDS, PAGE_SIZE, TOKEN, USE_CUSTOM_EMOJI, app, catalog_rows, ensure_access, esc,
-                home_only, is_admin, member_ok, series_rows, series_text, show, show_home)
+                free_rows, free_seasons_of, home_only, is_admin, member_ok, series_rows, series_text, show, show_home)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("asa_catalog")
@@ -154,8 +154,26 @@ async def show_series(q: CallbackQuery):
         return await q.answer(T.NOT_AVAILABLE, show_alert=True)
     seasons = await app.db.seasons(int(sid))
     photo = row["cover_file_id"] or None
-    rows = series_rows(int(sid), origin, int(page), is_admin(q.from_user.id))
+    rows = series_rows(int(sid), origin, int(page), is_admin(q.from_user.id), free_seasons_of(row, seasons))
     await show(q, lambda: series_text(row, seasons, photo is not None), rows, photo=photo)
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("free:"))
+async def show_free(q: CallbackQuery):
+    """The 'Watch Free Season' button: one link per free season."""
+    if not await ensure_access(q):
+        return
+    _, sid, origin, page = q.data.split(":")
+    row = await app.db.get_series(int(sid))
+    if not row or (not row["visible"] and not is_admin(q.from_user.id)):
+        return await q.answer(T.NOT_AVAILABLE, show_alert=True)
+    free = free_seasons_of(row, await app.db.seasons(int(sid)))
+    linked = [s for s in free if s["watch_url"]]
+    if not linked:
+        return await q.answer(T.NO_FREE_LINK, show_alert=True)
+    missing = [esc(s["season_name"]) for s in free if not s["watch_url"]]
+    await show(q, lambda: T.free_seasons_screen(esc(row["title"]), missing), free_rows(int(sid), origin, int(page), linked))
     await q.answer()
 
 
@@ -164,8 +182,10 @@ async def show_series(q: CallbackQuery):
 async def packages(q: CallbackQuery):
     if not await ensure_access(q):
         return
-    rows = ([[B("contact", T.BTN_CONTACT, url=CONTACT_URL)]] if CONTACT_URL else []) + home_only()
-    await show(q, T.packages, rows)
+    rows = ([[B("contact", T.BTN_CONTACT, url=CONTACT_URL, style="primary")]] if CONTACT_URL else []) + home_only()
+    included = await app.db.all_package_series()
+    titles = [r["title"] for r in included[:12]]
+    await show(q, lambda: T.packages(titles, max(0, len(included) - 12)), rows)
     await q.answer()
 
 
@@ -235,7 +255,12 @@ async def main():
     await app.db.connect()
     app.bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     if USE_CUSTOM_EMOJI:
-        await EMO.load(app.bot, EMOJI_SET, parse_emoji_map(EMOJI_MAP))
+        manual = parse_emoji_map(EMOJI_MAP)
+        try:  # choices saved from the chat with /setemoji win over the environment variable
+            manual.update(parse_emoji_map(await app.db.get_setting("emoji_map") or ""))
+        except Exception:
+            log.exception("Could not read saved emoji choices")
+        await EMO.load(app.bot, EMOJI_SET, manual)
     dp = Dispatcher()
     dp.callback_query.outer_middleware(LeaveInputMode())
     dp.errors.register(on_error)
