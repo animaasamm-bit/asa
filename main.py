@@ -52,6 +52,27 @@ def em(name: str) -> str:
 def esc(value) -> str:
     return html.escape(str(value or ""), quote=False)
 
+# Emoji characters are removed from ordinary labels. Premium icons are supplied
+# separately through Telegram's custom-emoji entity/button-icon fields.
+_EMOJI_RE = re.compile(
+    "[\U0001F1E0-\U0001FAFF\U00002600-\U000027BF\U00002300-\U000023FF]"
+)
+
+def strip_regular_emoji(value: str) -> str:
+    value = _EMOJI_RE.sub("", value)
+    return re.sub(r"\s{2,}", " ", value).strip()
+
+def section(title: str, icon: str = "catalog") -> str:
+    return f"{em(icon)} <b>{title}</b>\n<code>━━━━━━━━━━━━━━━━━━</code>"
+
+def format_description(value: str | None) -> str:
+    """Keep admin-entered descriptions readable without italic styling."""
+    raw = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", raw) if part.strip()]
+    if not paragraphs:
+        return "ဖော်ပြချက်ကို မကြာမီ ထည့်သွင်းပေးပါမည်။"
+    return "\n\n".join(esc(part).replace("\n", "\n") for part in paragraphs)
+
 async def load_custom_emoji_pack(bot: Bot) -> None:
     """Load exact IDs from the user's selected Telegram custom-emoji pack."""
     try:
@@ -76,23 +97,28 @@ async def load_custom_emoji_pack(bot: Bot) -> None:
 BUTTON_CUSTOM_EMOJI = os.getenv("BUTTON_CUSTOM_EMOJI", "true").lower() in {"1", "true", "yes", "on"}
 
 def make_button(*, text: str, **kwargs):
-    """Create a button with a Premium icon when the feature is enabled."""
+    """Build clean text buttons with a separate Telegram Premium custom icon."""
     callback = str(kwargs.get("callback_data", ""))
-    label = text
+    clean_label = strip_regular_emoji(text)
+    if not clean_label:
+        clean_label = "ယခင်" if callback.startswith("catalog:") and callback.endswith(":-1") else "နောက်"
     if callback == "search": key = "search"
     elif callback == "packages": key = "package"
     elif callback == "account": key = "account"
-    elif callback in {"home", "catalog:0"} or callback.startswith("catalog:"): key = "home" if callback == "home" else "catalog"
-    elif callback == "verify" or "အတည်ပြု" in label or "ဖျက်ရန် အတည်ပြု" in label: key = "success"
-    elif callback.startswith("admin:delete") or "ဖျက်ရန်" in label: key = "trash"
-    elif callback.startswith("admin:edit") or callback.startswith("admin:field") or "ပြင်ရန်" in label: key = "edit"
-    elif callback.startswith("admin:") or "စီမံ" in label: key = "admin"
-    elif "ပြန်" in label or label.strip() in {"⬅️", "➡️"}: key = "back"
-    elif "📤" in label or "📥" in label: key = "file"
+    elif callback == "home": key = "home"
+    elif callback.startswith("catalog:") or callback.startswith("series:"): key = "catalog"
+    elif callback == "verify" or "အတည်ပြု" in clean_label: key = "success"
+    elif callback.startswith("admin:delete") or "ဖျက်ရန်" in clean_label: key = "trash"
+    elif callback.startswith("admin:edit") or callback.startswith("admin:field") or "ပြင်ရန်" in clean_label: key = "edit"
+    elif callback.startswith("admin:") or "စီမံ" in clean_label: key = "admin"
+    elif "ပြန်" in clean_label or clean_label in {"ယခင်", "နောက်"}: key = "back"
+    elif callback == "admin:export" or callback == "admin:import": key = "file"
+    elif kwargs.get("url"): key = "catalog"
     else: key = "catalog"
     if BUTTON_CUSTOM_EMOJI:
         kwargs["icon_custom_emoji_id"] = CUSTOM_EMOJI[key][0]
-    return InlineKeyboardButton(text=text, **kwargs)
+    return InlineKeyboardButton(text=clean_label, **kwargs)
+
 
 class AdminFlow(StatesGroup):
     new_title = State(); new_description = State(); new_availability = State(); new_cover = State()
@@ -102,29 +128,29 @@ class AdminFlow(StatesGroup):
 def is_admin(uid: int) -> bool: return uid in ADMIN_IDS
 
 def home_kb(admin: bool = False):
-    rows = [[make_button(text="📚 စီးရီးကတ်တလောက်", callback_data="catalog:0")],
-            [make_button(text="🔎 စီးရီးရှာဖွေရန်", callback_data="search")],
-            [make_button(text="💎 အဖွဲ့ဝင်ပက်ကေ့ချ်များ", callback_data="packages")],
-            [make_button(text="👤 ကျွန်ုပ်၏အကောင့်", callback_data="account")]]
-    if admin: rows.append([make_button(text="⚙️ စီမံခန့်ခွဲသူ", callback_data="admin")])
+    rows = [[make_button(text=" စီးရီးကတ်တလောက်", callback_data="catalog:0")],
+            [make_button(text=" စီးရီးရှာဖွေရန်", callback_data="search")],
+            [make_button(text=" အဖွဲ့ဝင်ပက်ကေ့ချ်များ", callback_data="packages")],
+            [make_button(text=" ကျွန်ုပ်၏အကောင့်", callback_data="account")]]
+    if admin: rows.append([make_button(text="️ စီမံခန့်ခွဲသူ", callback_data="admin")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def gate_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[[make_button(text="📢 ချန်နယ်သို့ ဝင်ရန်", url=CHANNEL_URL)], [make_button(text="✅ ဝင်ပြီးပါပြီ — စစ်ဆေးရန်", callback_data="verify")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[make_button(text=" ချန်နယ်သို့ ဝင်ရန်", url=CHANNEL_URL)], [make_button(text=" ဝင်ပြီးပါပြီ — စစ်ဆေးရန်", callback_data="verify")]])
 
 def catalog_kb(rows, page: int, total: int, admin: bool = False):
     buttons = [[make_button(text=f"{r['title']} · {AVAILABILITY.get(r['availability'],'အချက်အလက် ပြင်ဆင်နေဆဲ')}", callback_data=f"series:{r['id']}:{page}")] for r in rows]
     nav=[]
-    if page > 0: nav.append(make_button(text="⬅️", callback_data=f"catalog:{page-1}"))
-    if (page+1)*PAGE_SIZE < total: nav.append(make_button(text="➡️", callback_data=f"catalog:{page+1}"))
+    if page > 0: nav.append(make_button(text="ယခင်", callback_data=f"catalog:{page-1}"))
+    if (page+1)*PAGE_SIZE < total: nav.append(make_button(text="နောက်", callback_data=f"catalog:{page+1}"))
     if nav: buttons.append(nav)
-    buttons.append([make_button(text="🏠 ပင်မစာမျက်နှာ", callback_data="home")])
-    if admin: buttons.append([make_button(text="🛠 စာရင်း စီမံရန်", callback_data="admin:series:0")])
+    buttons.append([make_button(text=" ပင်မစာမျက်နှာ", callback_data="home")])
+    if admin: buttons.append([make_button(text=" စာရင်း စီမံရန်", callback_data="admin:series:0")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def series_actions(sid: int, page: int, admin: bool = False):
     rows = [[make_button(text="⬅️ စီးရီးစာရင်းသို့ ပြန်ရန်", callback_data=f"catalog:{page}")]]
-    if admin: rows.insert(0,[make_button(text="✏️ ဤစီးရီးကို ပြင်ဆင်ရန်", callback_data=f"admin:edit:{sid}")])
+    if admin: rows.insert(0,[make_button(text="️ ဤစီးရီးကို ပြင်ဆင်ရန်", callback_data=f"admin:edit:{sid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 async def member_ok(bot: Bot, db: Database, uid: int) -> bool:
@@ -155,14 +181,17 @@ async def ensure_access(event: Message | CallbackQuery, bot: Bot, db: Database) 
 
 def welcome_text() -> str:
     return (
-        f"{em('premium')} <b>ANIMATION BY ASA</b>\n"
-        "<i>သင်နှစ်သက်သော animation series များကို တစ်နေရာတည်းတွင် ရှာဖွေကြည့်ရှုနိုင်ပါသည်။</i>\n\n"
-        f"{em('catalog')} <b>ကတ်တလောက်</b>\n"
-        "စီးရီးအမည်၊ အကျဉ်းချုပ်နှင့် ရရှိနိုင်သော Season များကို ကြည့်ရှုပါ။\n\n"
-        f"{em('package')} <b>အဖွဲ့ဝင်အသုံးပြုခွင့်</b>\n"
-        "သင့်ပက်ကေ့ချ်နှင့် ကိုက်ညီသော စီးရီးများကို အသုံးပြုနိုင်ပါသည်။\n\n"
-        "အောက်ပါမီနူးမှ စတင်ရွေးချယ်ပါ။"
+        f"{em('premium')} <b>ＡＮＩＭＡＴＩＯＮ ＢＹ ＡＳＡ</b>\n"
+        "<code>━━━━━━━━━━━━━━━━━━</code>\n"
+        "Animation series များကို စနစ်တကျ ရှာဖွေကြည့်ရှုနိုင်သော သီးသန့်ကတ်တလောက်နေရာ ဖြစ်ပါသည်။\n\n"
+        f"{section('စီးရီးကတ်တလောက်', 'catalog')}\n"
+        "စီးရီးအမည်၊ အကြောင်းအရာအကျဉ်းနှင့် ရရှိနိုင်သော Season များကို တစ်နေရာတည်းတွင် ကြည့်ရှုနိုင်ပါသည်။\n\n"
+        f"{section('အဖွဲ့ဝင်အသုံးပြုခွင့်', 'package')}\n"
+        "သင့်အကောင့်တွင် အတည်ပြုထားသော ပက်ကေ့ချ်အလိုက် စီးရီးများကို အသုံးပြုနိုင်ပါသည်။\n\n"
+        "<b>စတင်ရန် အောက်ပါမီနူးမှ ရွေးချယ်ပါ။</b>\n"
+        "<code>━━━━━━━━━━━━━━━━━━</code>"
     )
+
 
 async def send_home(target: Message | CallbackQuery, admin: bool):
     text = welcome_text()
@@ -228,11 +257,11 @@ async def main():
 
     def admin_kb():
         return InlineKeyboardMarkup(inline_keyboard=[
-            [make_button(text="📚 စီးရီး စီမံရန်", callback_data="admin:series:0")],
-            [make_button(text="➕ စီးရီး အသစ်ထည့်ရန်", callback_data="admin:add")],
-            [make_button(text="📤 ဒေတာဘေ့စ် ထုတ်ယူရန်", callback_data="admin:export")],
-            [make_button(text="📥 ဒေတာဘေ့စ် ထည့်သွင်းရန်", callback_data="admin:import")],
-            [make_button(text="🏠 ပင်မစာမျက်နှာ", callback_data="home")]])
+            [make_button(text=" စီးရီး စီမံရန်", callback_data="admin:series:0")],
+            [make_button(text=" စီးရီး အသစ်ထည့်ရန်", callback_data="admin:add")],
+            [make_button(text=" ဒေတာဘေ့စ် ထုတ်ယူရန်", callback_data="admin:export")],
+            [make_button(text=" ဒေတာဘေ့စ် ထည့်သွင်းရန်", callback_data="admin:import")],
+            [make_button(text=" ပင်မစာမျက်နှာ", callback_data="home")]])
 
     @dp.callback_query(F.data == "verify")
     async def verify(q: CallbackQuery):
@@ -265,13 +294,13 @@ async def main():
         if not row or (not row['visible'] and not is_admin(q.from_user.id)): return await q.answer("ဤစီးရီးကို လတ်တလော ကြည့်ရှု၍ မရသေးပါ။",show_alert=True)
         seasons=await db.seasons(int(sid))
         season_text="\n".join(
-            f"• <b>{esc(season['season_name'])}</b>" + (f" — {esc(season['description'])}" if season['description'] else "")
+            f"— <b>{esc(season['season_name'])}</b>" + (f"\n{format_description(season['description'])}" if season['description'] else "")
             for season in seasons
         ) or "Season အချက်အလက် မထည့်ရသေးပါ။"
-        desc=esc(row['description']) or "ဤစီးရီး၏ ဖော်ပြချက်ကို မကြာမီ ထည့်သွင်းပေးပါမည်။"
-        text=(f"{em('catalog')} <b>{esc(row['title'])}</b>\n\n{desc}\n\n"
-              f"<b>ရရှိနိုင်မှု</b>\n{AVAILABILITY.get(row['availability'], AVAILABILITY['updating'])}\n\n"
-              f"<b>Season များ</b>\n{season_text}")
+        desc=format_description(row['description'])
+        text=(f"{section(esc(row['title']), 'catalog')}\n\n{desc}\n\n"
+              f"{section('ရရှိနိုင်မှု', 'premium')}\n{AVAILABILITY.get(row['availability'], AVAILABILITY['updating'])}\n\n"
+              f"{section('Season များ', 'file')}\n{season_text}")
         kb=series_actions(int(sid),int(page),is_admin(q.from_user.id))
         if row['cover_file_id']:
             try: await q.message.answer_photo(row['cover_file_id'],caption=text,reply_markup=kb)
@@ -283,15 +312,20 @@ async def main():
     async def packages(q: CallbackQuery):
         if not await ensure_access(q,bot,db): return
         package_text = (
-            f"{em('package')} <b>အဖွဲ့ဝင်ပက်ကေ့ချ်များ</b>\n"
-            "<i>ပက်ကေ့ချ်အားလုံးသည် တစ်ကြိမ်ပေးချေပြီး တစ်သက်တာအသုံးပြုခွင့်ဖြစ်သည်။ သက်တမ်းတိုးရန် မလိုပါ။</i>\n\n"
-            f"{em('catalog')} <b>BASIC — 6,000 MMK</b>\nရွေးချယ်ထားသော စီးရီးတစ်ခုကို အသုံးပြုခွင့်။\n\n"
-            f"{em('premium')} <b>PREMIUM — 15,000 MMK</b>\nPremium အဆင့်ရှိ စီးရီးများကို အသုံးပြုခွင့်။\n\n"
-            f"{em('vip')} <b>VIP — 25,000 MMK</b>\nPREMIUM အခွင့်အရေးများအပြင် Family Guy Season 23 နှင့် BoJack Horseman Season အားလုံး ပါဝင်သည်။\n\n"
-            f"{em('success')} <b>VVIP — 35,000 MMK</b>\nလက်ရှိ အခပေးစီးရီးများနှင့် နောင်ထပ်မံထည့်သွင်းမည့် အခပေးစီးရီးများကို အသုံးပြုခွင့်။\n\n"
-            "<b>ပက်ကေ့ချ်အဆင့်မြှင့်တင်ခြင်း</b>\n"
+            f"{section('အဖွဲ့ဝင်ပက်ကေ့ချ်များ', 'package')}\n"
+            "<b>တစ်ကြိမ်ပေးချေမှု · တစ်သက်တာအသုံးပြုခွင့်</b>\n"
+            "သက်တမ်းကုန်ဆုံးခြင်းနှင့် လစဉ်သက်တမ်းတိုးခြင်း မရှိပါ။\n\n"
+            f"{section('BASIC — 6,000 MMK', 'catalog')}\n"
+            "ရွေးချယ်ထားသော စီးရီးတစ်ခုကိုသာ အသုံးပြုခွင့်ရရှိမည်။\n\n"
+            f"{section('PREMIUM — 15,000 MMK', 'premium')}\n"
+            "PREMIUM အဆင့်သတ်မှတ်ထားသော စီးရီးများကို အသုံးပြုခွင့်ရရှိမည်။\n\n"
+            f"{section('VIP — 25,000 MMK', 'vip')}\n"
+            "PREMIUM အခွင့်အရေးများအပြင် Family Guy Season 23 နှင့် BoJack Horseman Season အားလုံး ပါဝင်သည်။\n\n"
+            f"{section('VVIP — 35,000 MMK', 'success')}\n"
+            "လက်ရှိ အခပေးစီးရီးများနှင့် အနာဂတ်တွင် ထပ်မံထည့်သွင်းမည့် အခပေးစီးရီးများကို အသုံးပြုခွင့်ရရှိမည်။\n\n"
+            f"{section('ပက်ကေ့ချ်အဆင့်မြှင့်တင်ခြင်း', 'edit')}\n"
             "PREMIUM မှ VIP သို့၊ VIP မှ VVIP သို့ အဆင့်မြှင့်ရာတွင် တစ်ဆင့်လျှင် 15,000 MMK ကျသင့်သည်။ BASIC ပက်ကေ့ချ်ကို အဆင့်မြှင့်၍ မရပါ။\n\n"
-            "ဝယ်ယူရန် သို့မဟုတ် ပက်ကေ့ချ်အကြောင်း မေးမြန်းရန် ချန်နယ်စီမံခန့်ခွဲသူထံ ဆက်သွယ်ပါ။"
+            "ဝယ်ယူရန် သို့မဟုတ် အသေးစိတ်မေးမြန်းရန် ချန်နယ်စီမံခန့်ခွဲသူထံ ဆက်သွယ်ပါ။"
         )
         await q.message.edit_text(package_text,reply_markup=home_kb(is_admin(q.from_user.id)))
         await q.answer()
@@ -350,7 +384,7 @@ async def main():
             try: value=int(value)
             except ValueError: return await m.answer("ကိန်းပြည့်တစ်ခု ပေးပို့ပါ။")
         await db.update_series(sid,field,value); await state.clear()
-        await m.answer("✅ စီးရီးအချက်အလက် ပြင်ဆင်ပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[make_button(text="စီးရီး စီမံရန်",callback_data=f"admin:edit:{sid}")],[make_button(text="စီမံခန့်ခွဲသူ စာမျက်နှာ",callback_data="admin")]]))
+        await m.answer(f"{em('success')} <b>စီးရီးအချက်အလက် ပြင်ဆင်ပြီးပါပြီ။</b>",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[make_button(text="စီးရီး စီမံရန်",callback_data=f"admin:edit:{sid}")],[make_button(text="စီမံခန့်ခွဲသူ စာမျက်နှာ",callback_data="admin")]]))
 
     @dp.callback_query(F.data == "admin")
     async def admin_home(q: CallbackQuery):
@@ -364,9 +398,9 @@ async def main():
         buttons=[[make_button(text=f"{r['title']} · {AVAILABILITY.get(r['availability'],'အချက်အလက် ပြင်ဆင်နေဆဲ')}",callback_data=f"admin:edit:{r['id']}")] for r in rows]
         nav=[]
         if page>0: nav.append(make_button(text="⬅️",callback_data=f"admin:series:{page-1}"))
-        if (page+1)*PAGE_SIZE<total: nav.append(make_button(text="➡️",callback_data=f"admin:series:{page+1}"))
+        if (page+1)*PAGE_SIZE<total: nav.append(make_button(text="️",callback_data=f"admin:series:{page+1}"))
         if nav: buttons.append(nav)
-        buttons.append([make_button(text="➕ စီးရီး အသစ်ထည့်ရန်",callback_data="admin:add")])
+        buttons.append([make_button(text=" စီးရီး အသစ်ထည့်ရန်",callback_data="admin:add")])
         buttons.append([make_button(text="⬅️ စီမံခန့်ခွဲသူ စာမျက်နှာ",callback_data="admin")])
         await q.message.edit_text(f"{em('admin')} <b>စီးရီးစီမံခန့်ခွဲမှု</b>\nစုစုပေါင်း {total} ခု\n\nပြင်ဆင်လိုသော စီးရီးကို ရွေးချယ်ပါ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)); await q.answer()
 
@@ -379,8 +413,8 @@ async def main():
             [make_button(text="အမည် ပြင်ရန်",callback_data=f"admin:field:{sid}:title"),make_button(text="ဖော်ပြချက် ပြင်ရန်",callback_data=f"admin:field:{sid}:description")],
             [make_button(text="အသုံးပြုနိုင်မှု အခြေအနေ ပြောင်းရန်",callback_data=f"admin:field:{sid}:availability"),make_button(text="မျက်နှာဖုံးပုံ ပြောင်းရန်",callback_data=f"admin:field:{sid}:cover_file_id")],
             [make_button(text="ပြသရန် / ဖျောက်ရန်",callback_data=f"admin:field:{sid}:visible"),make_button(text="အစီအစဉ် သတ်မှတ်ရန်",callback_data=f"admin:field:{sid}:sort_order")],
-            [make_button(text="➕ Season အသစ်ထည့်ရန်",callback_data=f"admin:season:add:{sid}"),make_button(text="📋 Season များ",callback_data=f"admin:season:list:{sid}")],
-            [make_button(text="🗑 စီးရီး ဖျက်ရန်",callback_data=f"admin:delete:{sid}")],
+            [make_button(text=" Season အသစ်ထည့်ရန်",callback_data=f"admin:season:add:{sid}"),make_button(text=" Season များ",callback_data=f"admin:season:list:{sid}")],
+            [make_button(text=" စီးရီး ဖျက်ရန်",callback_data=f"admin:delete:{sid}")],
             [make_button(text="⬅️ နောက်သို့",callback_data="admin:series:0")]])
         await q.message.edit_text(f"{em('admin')} <b>{esc(r['title'])}</b>\n\n<b>ရရှိနိုင်မှု</b>: {AVAILABILITY.get(r['availability'], AVAILABILITY['updating'])}\n<b>ပြသမှု</b>: {'ပြသထားသည်' if r['visible'] else 'ဖျောက်ထားသည်'}\n\nပြင်ဆင်လိုသည့်အချက်ကို ရွေးချယ်ပါ။",reply_markup=kb); await q.answer()
 
@@ -396,7 +430,7 @@ async def main():
         if not is_admin(m.from_user.id): return
         data=await state.get_data()
         if data.get("field") != "cover_file_id": return
-        await db.update_series(int(data["sid"]),"cover_file_id",m.photo[-1].file_id); await state.clear(); await m.answer("✅ မျက်နှာဖုံးပုံ ပြင်ဆင်ပြီးပါပြီ။")
+        await db.update_series(int(data["sid"]),"cover_file_id",m.photo[-1].file_id); await state.clear(); await m.answer(f"{em('success')} <b>မျက်နှာဖုံးပုံ ပြင်ဆင်ပြီးပါပြီ။</b>")
 
     @dp.callback_query(F.data == "admin:add")
     async def add_series(q: CallbackQuery,state: FSMContext):
@@ -427,7 +461,7 @@ async def main():
         data=await state.get_data()
         try: result=await db.create_series(data["title"],data["description"],data["availability"],m.photo[-1].file_id)
         except Exception as e: await state.clear(); return await m.answer(f"စီးရီး ထည့်၍ မရပါ: {e}")
-        await state.clear(); await m.answer(f"✅ စီးရီးအသစ် ထည့်ပြီးပါပြီ #{result['id']} — {data['title']}",reply_markup=admin_kb())
+        await state.clear(); await m.answer(f"{em('success')} <b>စီးရီးအသစ် ထည့်ပြီးပါပြီ</b> #{result['id']} — {esc(data['title'])}",reply_markup=admin_kb())
 
     @dp.message(StateFilter(AdminFlow.new_cover))
     async def add_cover_skip(m: Message,state: FSMContext):
@@ -436,7 +470,7 @@ async def main():
         data=await state.get_data()
         try: result=await db.create_series(data["title"],data["description"],data["availability"],None)
         except Exception as e: await state.clear(); return await m.answer(f"စီးရီး ထည့်၍ မရပါ: {e}")
-        await state.clear(); await m.answer(f"✅ စီးရီးအသစ် ထည့်ပြီးပါပြီ #{result['id']} — {data['title']}",reply_markup=admin_kb())
+        await state.clear(); await m.answer(f"{em('success')} <b>စီးရီးအသစ် ထည့်ပြီးပါပြီ</b> #{result['id']} — {esc(data['title'])}",reply_markup=admin_kb())
 
     @dp.callback_query(F.data.startswith("admin:season:add:"))
     async def season_add(q: CallbackQuery,state: FSMContext):
@@ -453,7 +487,7 @@ async def main():
     async def season_desc(m: Message,state: FSMContext):
         if not is_admin(m.from_user.id): return
         d=await state.get_data(); await db.add_season(d["sid"],d["season_name"],"" if m.text.strip()=="-" else m.text.strip()); await state.clear()
-        await m.answer("✅ Season သိမ်းဆည်းပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[make_button(text="စီးရီး စီမံရန်",callback_data=f"admin:edit:{d['sid']}")]]))
+        await m.answer(f"{em('success')} <b>Season သိမ်းဆည်းပြီးပါပြီ။</b>",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[make_button(text="စီးရီး စီမံရန်",callback_data=f"admin:edit:{d['sid']}")]]))
 
     @dp.callback_query(F.data.startswith("admin:season:list:"))
     async def season_list(q: CallbackQuery):
@@ -461,7 +495,7 @@ async def main():
         sid=int(q.data.split(":")[3]); rows=await db.seasons(sid)
         buttons=[]
         for index, r in enumerate(rows):
-            buttons.append([make_button(text=f"✏️ {r['season_name']}",callback_data=f"admin:season:edit:{sid}:{r['id']}"),make_button(text="⬆️",callback_data=f"admin:season:move:{sid}:{r['id']}:up"),make_button(text="⬇️",callback_data=f"admin:season:move:{sid}:{r['id']}:down"),make_button(text="🗑",callback_data=f"admin:season:del:{sid}:{r['id']}")])
+            buttons.append([make_button(text=f"ပြင်ရန် {r['season_name']}",callback_data=f"admin:season:edit:{sid}:{r['id']}"),make_button(text="အပေါ်",callback_data=f"admin:season:move:{sid}:{r['id']}:up"),make_button(text="အောက်",callback_data=f"admin:season:move:{sid}:{r['id']}:down"),make_button(text="ဖျက်",callback_data=f"admin:season:del:{sid}:{r['id']}")])
         buttons.append([make_button(text="⬅️ နောက်သို့",callback_data=f"admin:edit:{sid}")])
         await q.message.edit_text("Season များကို ပြင်ဆင်ခြင်း၊ အစီအစဉ်ပြောင်းခြင်း သို့မဟုတ် ဖျက်ခြင်း ပြုလုပ်နိုင်သည်။",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)); await q.answer()
 
@@ -490,7 +524,7 @@ async def main():
         d=await state.get_data(); value=m.text.strip()
         description="" if value=="/clear" else (d.get("season_description","") if value=="-" else value)
         await db.update_season(d["season_id"],d["season_name"],description); await state.clear()
-        await m.answer("✅ Season အချက်အလက် ပြင်ဆင်ပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[make_button(text="Season များ စီမံရန်",callback_data=f"admin:season:list:{d['sid']}")]]))
+        await m.answer(f"{em('success')} <b>Season အချက်အလက် ပြင်ဆင်ပြီးပါပြီ။</b>",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[make_button(text="Season များ စီမံရန်",callback_data=f"admin:season:list:{d['sid']}")]]))
 
     @dp.callback_query(F.data.startswith("admin:season:move:"))
     async def season_move(q: CallbackQuery):
@@ -499,7 +533,7 @@ async def main():
         await db.move_season(int(season_id),direction)
         rows=await db.seasons(int(sid)); buttons=[]
         for r in rows:
-            buttons.append([make_button(text=f"✏️ {r['season_name']}",callback_data=f"admin:season:edit:{sid}:{r['id']}"),make_button(text="⬆️",callback_data=f"admin:season:move:{sid}:{r['id']}:up"),make_button(text="⬇️",callback_data=f"admin:season:move:{sid}:{r['id']}:down"),make_button(text="🗑",callback_data=f"admin:season:del:{sid}:{r['id']}")])
+            buttons.append([make_button(text=f"ပြင်ရန် {r['season_name']}",callback_data=f"admin:season:edit:{sid}:{r['id']}"),make_button(text="အပေါ်",callback_data=f"admin:season:move:{sid}:{r['id']}:up"),make_button(text="အောက်",callback_data=f"admin:season:move:{sid}:{r['id']}:down"),make_button(text="ဖျက်",callback_data=f"admin:season:del:{sid}:{r['id']}")])
         buttons.append([make_button(text="⬅️ နောက်သို့",callback_data=f"admin:edit:{sid}")])
         await q.message.edit_text("Season များကို ပြင်ဆင်ခြင်း၊ အစီအစဉ်ပြောင်းခြင်း သို့မဟုတ် ဖျက်ခြင်း ပြုလုပ်နိုင်သည်။",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)); await q.answer("အစီအစဉ် ပြောင်းလဲပြီးပါပြီ။")
 
@@ -509,7 +543,7 @@ async def main():
         _,_,_,sid,season_id=q.data.split(":"); await db.remove_season(int(season_id)); await q.answer("Season ကို ဖယ်ရှားပြီးပါပြီ။")
         rows=await db.seasons(int(sid)); buttons=[]
         for r in rows:
-            buttons.append([make_button(text=f"✏️ {r['season_name']}",callback_data=f"admin:season:edit:{sid}:{r['id']}"),make_button(text="⬆️",callback_data=f"admin:season:move:{sid}:{r['id']}:up"),make_button(text="⬇️",callback_data=f"admin:season:move:{sid}:{r['id']}:down"),make_button(text="🗑",callback_data=f"admin:season:del:{sid}:{r['id']}")])
+            buttons.append([make_button(text=f"ပြင်ရန် {r['season_name']}",callback_data=f"admin:season:edit:{sid}:{r['id']}"),make_button(text="အပေါ်",callback_data=f"admin:season:move:{sid}:{r['id']}:up"),make_button(text="အောက်",callback_data=f"admin:season:move:{sid}:{r['id']}:down"),make_button(text="ဖျက်",callback_data=f"admin:season:del:{sid}:{r['id']}")])
         buttons.append([make_button(text="⬅️ နောက်သို့",callback_data=f"admin:edit:{sid}")])
         await q.message.edit_text("Season များကို ပြင်ဆင်ခြင်း၊ အစီအစဉ်ပြောင်းခြင်း သို့မဟုတ် ဖျက်ခြင်း ပြုလုပ်နိုင်သည်။",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
@@ -547,7 +581,7 @@ async def main():
         await bot.download_file(file.file_path,destination=tmp)
         try:
             payload=json.loads(tmp.read_text(encoding="utf-8")); counts=await db.import_data(payload)
-            await m.answer("✅ ဒေတာ ထည့်သွင်းပြီးပါပြီ (မှတ်တမ်းများ ပေါင်းစည်းထားသည်):\n"+"\n".join(f"{k}: {v}" for k,v in counts.items()))
+            await m.answer(f"{em('success')} <b>ဒေတာ ထည့်သွင်းပြီးပါပြီ</b> (မှတ်တမ်းများ ပေါင်းစည်းထားသည်):\n"+"\n".join(f"{k}: {v}" for k,v in counts.items()))
         except Exception as e: await m.answer(f"ဒေတာ ထည့်သွင်းမှု မအောင်မြင်ပါ။ ပြောင်းလဲမှုများကို မူလအခြေအနေသို့ ပြန်ထားပါသည်။ အသေးစိတ်: {e}")
         finally: tmp.unlink(missing_ok=True); await state.clear()
 
