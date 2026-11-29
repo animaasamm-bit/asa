@@ -743,4 +743,242 @@ async def main():
         try:
             await q.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         except TelegramBadRequest:
-            await q.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=
+            await q.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        await q.answer()
+
+    @dp.callback_query(F.data.startswith("admin:season:edit:"))
+    async def season_edit_start(q: CallbackQuery, state: FSMContext):
+        if not is_admin(q.from_user.id):
+            return await q.answer("Access denied", show_alert=True)
+        _, _, _, sid, season_id = q.data.split(":")
+        rows = await db.seasons(int(sid))
+        season = next((x for x in rows if x["id"] == int(season_id)), None)
+        if not season:
+            return await q.answer("Season not found", show_alert=True)
+        await state.update_data(
+            sid=int(sid),
+            season_id=int(season_id),
+            season_name=season["season_name"],
+            season_description=season["description"],
+        )
+        await state.set_state(AdminFlow.season_edit_name)
+        await q.message.answer(
+            f"Current name: {season['season_name']}\nSend the new name, or - to keep it."
+        )
+        await q.answer()
+
+    @dp.message(StateFilter(AdminFlow.season_edit_name), F.text)
+    async def season_edit_name(m: Message, state: FSMContext):
+        if not is_admin(m.from_user.id):
+            return
+        d = await state.get_data()
+        if m.text.strip() != "-":
+            await state.update_data(season_name=m.text.strip())
+        await state.set_state(AdminFlow.season_edit_description)
+        await m.answer(
+            f"Current description: {d.get('season_description') or '(empty)'}\n"
+            "Send new description, - to keep it, or /clear to remove it."
+        )
+
+    @dp.message(StateFilter(AdminFlow.season_edit_description), F.text)
+    async def season_edit_desc(m: Message, state: FSMContext):
+        if not is_admin(m.from_user.id):
+            return
+        d = await state.get_data()
+        value = m.text.strip()
+        description = "" if value == "/clear" else (d.get("season_description", "") if value == "-" else value)
+        await db.update_season(d["season_id"], d["season_name"], description)
+        await state.clear()
+        await m.answer(
+            "✅ Season updated.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="Manage seasons", callback_data=f"admin:season:list:{d['sid']}")]
+                ]
+            ),
+        )
+
+    @dp.callback_query(F.data.startswith("admin:season:move:"))
+    async def season_move(q: CallbackQuery):
+        if not is_admin(q.from_user.id):
+            return await q.answer("Access denied", show_alert=True)
+        _, _, _, sid, season_id, direction = q.data.split(":")
+        await db.move_season(int(season_id), direction)
+        await q.answer("Order updated")
+        rows = await db.seasons(int(sid))
+        buttons = []
+        for r in rows:
+            buttons.append(
+                [
+                    InlineKeyboardButton(text=f"✏️ {r['season_name']}", callback_data=f"admin:season:edit:{sid}:{r['id']}"),
+                    InlineKeyboardButton(text="⬆️", callback_data=f"admin:season:move:{sid}:{r['id']}:up"),
+                    InlineKeyboardButton(text="⬇️", callback_data=f"admin:season:move:{sid}:{r['id']}:down"),
+                    InlineKeyboardButton(text="🗑", callback_data=f"admin:season:del:{sid}:{r['id']}"),
+                ]
+            )
+        buttons.append([InlineKeyboardButton(text="⬅️ Back", callback_data=f"admin:edit:{sid}:0")])
+        try:
+            await q.message.edit_text(
+                "Manage seasons: edit, reorder or remove.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            )
+        except TelegramBadRequest:
+            pass
+
+    @dp.callback_query(F.data.startswith("admin:season:del:"))
+    async def season_delete(q: CallbackQuery):
+        if not is_admin(q.from_user.id):
+            return await q.answer("Access denied", show_alert=True)
+        _, _, _, sid, season_id = q.data.split(":")
+        await db.remove_season(int(season_id))
+        await q.answer("Season removed")
+        rows = await db.seasons(int(sid))
+        buttons = []
+        for r in rows:
+            buttons.append(
+                [
+                    InlineKeyboardButton(text=f"✏️ {r['season_name']}", callback_data=f"admin:season:edit:{sid}:{r['id']}"),
+                    InlineKeyboardButton(text="⬆️", callback_data=f"admin:season:move:{sid}:{r['id']}:up"),
+                    InlineKeyboardButton(text="⬇️", callback_data=f"admin:season:move:{sid}:{r['id']}:down"),
+                    InlineKeyboardButton(text="🗑", callback_data=f"admin:season:del:{sid}:{r['id']}"),
+                ]
+            )
+        buttons.append([InlineKeyboardButton(text="⬅️ Back", callback_data=f"admin:edit:{sid}:0")])
+        try:
+            await q.message.edit_text(
+                "Manage seasons: edit, reorder or remove." if rows else "No seasons yet.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            )
+        except TelegramBadRequest:
+            pass
+
+    # ---------------- admin: delete series ----------------
+
+    @dp.callback_query(F.data.startswith("admin:delete:"))
+    async def delete_ask(q: CallbackQuery):
+        if not is_admin(q.from_user.id):
+            return await q.answer("Access denied", show_alert=True)
+        parts = q.data.split(":")
+        sid = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        try:
+            await q.message.edit_text(
+                "Delete this series and its season list? This cannot be undone.",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="Confirm delete", callback_data=f"admin:deleteconfirm:{sid}:{page}")],
+                        [InlineKeyboardButton(text="Cancel", callback_data=f"admin:edit:{sid}:{page}")],
+                    ]
+                ),
+            )
+        except TelegramBadRequest:
+            pass
+        await q.answer()
+
+    @dp.callback_query(F.data.startswith("admin:deleteconfirm:"))
+    async def delete_confirm(q: CallbackQuery):
+        if not is_admin(q.from_user.id):
+            return await q.answer("Access denied", show_alert=True)
+        parts = q.data.split(":")
+        sid = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        await db.delete_series(sid)
+        await q.answer("Series deleted")
+        try:
+            await q.message.edit_text(
+                "Series deleted.",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="⬅️ Manage series", callback_data=f"admin:series:{page}")],
+                        [InlineKeyboardButton(text="🏠 Admin panel", callback_data="admin")],
+                    ]
+                ),
+            )
+        except TelegramBadRequest:
+            pass
+
+    # ---------------- admin: export / import ----------------
+
+    @dp.callback_query(F.data == "admin:export")
+    async def export_db(q: CallbackQuery):
+        if not is_admin(q.from_user.id):
+            return await q.answer("Access denied", show_alert=True)
+        data = await db.export_data()
+        path = Path(tempfile.gettempdir()) / f"asa_catalog_backup_{q.from_user.id}.json"
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        await q.message.answer_document(
+            FSInputFile(path),
+            caption="Database export: members, catalog, seasons, purchases and entitlements.",
+        )
+        path.unlink(missing_ok=True)
+        await q.answer("Export ready")
+
+    @dp.callback_query(F.data == "admin:import")
+    async def import_prompt(q: CallbackQuery, state: FSMContext):
+        if not is_admin(q.from_user.id):
+            return await q.answer("Access denied", show_alert=True)
+        await state.update_data(awaiting_import=True)
+        await q.message.answer(
+            "Upload a JSON backup exported by this bot. "
+            "Members, series and seasons are merged. Purchases and entitlements already "
+            "present (by id) are skipped, not overwritten."
+        )
+        await q.answer()
+
+    @dp.message(F.document)
+    async def import_file(m: Message, state: FSMContext):
+        if not is_admin(m.from_user.id):
+            return
+        d = await state.get_data()
+        if not d.get("awaiting_import"):
+            return
+        if not (m.document.file_name or "").lower().endswith(".json"):
+            return await m.answer("Please upload a .json backup file.")
+        file = await bot.get_file(m.document.file_id)
+        tmp = Path(tempfile.gettempdir()) / f"asa_import_{m.from_user.id}.json"
+        await bot.download_file(file.file_path, destination=tmp)
+        try:
+            payload = json.loads(tmp.read_text(encoding="utf-8"))
+            counts = await db.import_data(payload)
+            await m.answer(
+                "✅ Import complete (merged records):\n"
+                + "\n".join(f"{k}: {v}" for k, v in counts.items())
+            )
+        except Exception as e:
+            await m.answer(f"Import failed; transaction rolled back. Details: {e}")
+        finally:
+            tmp.unlink(missing_ok=True)
+            await state.clear()
+
+    # ---------------- fallback ----------------
+
+    @dp.message()
+    async def fallback(m: Message, state: FSMContext):
+        # Do not swallow messages that belong to an active FSM step.
+        if await state.get_state() is not None:
+            return
+        await db.touch_member(m.from_user)
+        if await ensure_access(m, bot, db):
+            await m.answer(
+                "Use the buttons below to browse the catalog.",
+                reply_markup=home_kb(is_admin(m.from_user.id)),
+            )
+
+    # ---------------- run ----------------
+
+    backup_task = asyncio.create_task(automatic_backup_loop(db))
+    try:
+        log.info("Catalog bot starting; admins=%s", len(ADMIN_IDS))
+        await dp.start_polling(bot)
+    finally:
+        backup_task.cancel()
+        try:
+            await backup_task
+        except asyncio.CancelledError:
+            pass
+        await bot.session.close()
+        await db.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
