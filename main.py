@@ -8,7 +8,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, InputFile, FSInputFile
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
 from aiogram.exceptions import TelegramBadRequest
 from db import Database
 
@@ -21,6 +21,7 @@ CHANNEL_ID = os.getenv("CHANNEL_ID", "@Animationbyasa")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/Animationbyasa")
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 PAGE_SIZE = 6
+WELCOME_IMAGE_PATH = Path(os.getenv("WELCOME_IMAGE_PATH", str(Path(__file__).with_name("file_00000000fce88207828570e564df940b.png"))))
 BACKUP_DIR = Path(os.getenv("BACKUP_DIR", "/app/data/backups"))
 BACKUP_RETENTION = max(1, int(os.getenv("BACKUP_RETENTION", "7")))
 AVAILABILITY = {"free":"အခမဲ့", "basic":"BASIC", "premium":"PREMIUM", "vip":"VIP", "vvip":"VVIP", "updating":"အချက်အလက် ပြင်ဆင်နေဆဲ"}
@@ -87,6 +88,26 @@ async def send_home(target: Message | CallbackQuery, admin: bool):
         await target.answer()
     else: await target.answer(text, reply_markup=home_kb(admin))
 
+
+async def send_welcome(message: Message, admin: bool):
+    """Send the premium welcome artwork when available, otherwise use text."""
+    caption = (
+        "✦ <b>ANIMATION BY ASA</b> ✦\\n"
+        "သင်နှစ်သက်သော Animation စီးရီးများကို တစ်နေရာတည်းတွင် ရှာဖွေကြည့်ရှုလိုက်ပါ။\\n\\n"
+        "အောက်ပါ မီနူးမှ စတင်ရွေးချယ်နိုင်ပါသည်။"
+    )
+    if WELCOME_IMAGE_PATH.is_file():
+        try:
+            await message.answer_photo(
+                FSInputFile(WELCOME_IMAGE_PATH),
+                caption=caption,
+                reply_markup=home_kb(admin),
+            )
+            return
+        except (TelegramBadRequest, OSError):
+            log.exception("Could not send welcome image; falling back to text")
+    await message.answer(caption, reply_markup=home_kb(admin))
+
 async def automatic_backup_loop(db: Database):
     """Write a daily portable JSON backup to the configured persistent volume."""
     while True:
@@ -113,7 +134,7 @@ async def main():
     @dp.message(Command("start"))
     async def start(m: Message):
         await db.upsert_member(m.from_user)
-        if await ensure_access(m, bot, db): await send_home(m, is_admin(m.from_user.id))
+        if await ensure_access(m, bot, db): await send_welcome(m, is_admin(m.from_user.id))
 
     @dp.message(Command("help"))
     async def help_cmd(m: Message):
@@ -148,7 +169,7 @@ async def main():
     async def catalog(q: CallbackQuery):
         if not await ensure_access(q, bot, db): return
         page=int(q.data.split(":")[1]); rows,total=await db.list_series(page,PAGE_SIZE)
-        await q.message.edit_text(f"📚 <b>စီးရီးစာရင်း</b> · စုစုပေါင်း {total} ခု\nကြည့်ရှုလိုသော စီးရီးကို ရွေးချယ်ပါ။", reply_markup=catalog_kb(rows,page,total,is_admin(q.from_user.id)))
+        await q.message.edit_text(f"📚 <b>စီးရီးစာရင်း</b> · စုစုပေါင်း {total} ခု\nကြည့်ရှုလိုသော စီးရီးကို ရွေးချယ်ပါ။ ✦", reply_markup=catalog_kb(rows,page,total,is_admin(q.from_user.id)))
         await q.answer()
 
     @dp.callback_query(F.data.startswith("series:"))
@@ -158,7 +179,7 @@ async def main():
         if not row or (not row['visible'] and not is_admin(q.from_user.id)): return await q.answer("ဤစီးရီးကို လတ်တလော ကြည့်ရှု၍ မရသေးပါ။",show_alert=True)
         seasons=await db.seasons(int(sid)); season_text="\n".join(f"• {s['season_name']}" + (f" — {s['description']}" if s['description'] else "") for s in seasons) or "စာရင်း မထည့်ရသေးပါ။"
         desc=row['description'] or "ဖော်ပြချက်ကို ပြင်ဆင်နေဆဲ ဖြစ်ပါသည်။"
-        text=f"🎬 <b>{row['title']}</b>\n\n{desc}\n\n<b>အခြေအနေ:</b> {AVAILABILITY[row['availability']]}\n<b>Season များ:</b>\n{season_text}"
+        text=f"🎬 <b>{row['title']}</b>\n\n{desc}\n\n<b>အခြေအနေ:</b> {AVAILABILITY[row['availability']]}\n<b>📚 Season များ:</b>\n{season_text}"
         kb=series_actions(int(sid),int(page),is_admin(q.from_user.id))
         if row['cover_file_id']:
             try: await q.message.answer_photo(row['cover_file_id'],caption=text,reply_markup=kb)
@@ -210,7 +231,7 @@ async def main():
             try: value=int(value)
             except ValueError: return await m.answer("ကိန်းပြည့်တစ်ခု ပေးပို့ပါ။")
         await db.update_series(sid,field,value); await state.clear()
-        await m.answer("✅ စီးရီးအချက်အလက် ပြင်ဆင်ပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="စီးရီး စီမံရန်",callback_data=f"admin:edit:{sid}")],[InlineKeyboardButton(text="စီမံခန့်ခွဲသူ စာမျက်နှာ",callback_data="admin")]]))
+        await m.answer("✅ စီးရီးအချက်အလက် ပြင်ဆင်ပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📚 စီးရီး စီမံရန်",callback_data=f"admin:edit:{sid}")],[InlineKeyboardButton(text="🛠️ စီမံခန့်ခွဲသူ စာမျက်နှာ",callback_data="admin")]]))
 
     @dp.callback_query(F.data == "admin")
     async def admin_home(q: CallbackQuery):
@@ -236,9 +257,9 @@ async def main():
         sid=int(q.data.split(":")[2]); r=await db.get_series(sid)
         if not r: return await q.answer("မတွေ့ရှိပါ။",show_alert=True)
         kb=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="အမည် ပြင်ရန်",callback_data=f"admin:field:{sid}:title"),InlineKeyboardButton(text="ဖော်ပြချက် ပြင်ရန်",callback_data=f"admin:field:{sid}:description")],
-            [InlineKeyboardButton(text="အသုံးပြုနိုင်မှု အခြေအနေ ပြောင်းရန်",callback_data=f"admin:field:{sid}:availability"),InlineKeyboardButton(text="မျက်နှာဖုံးပုံ ပြောင်းရန်",callback_data=f"admin:field:{sid}:cover_file_id")],
-            [InlineKeyboardButton(text="ပြသရန် / ဖျောက်ရန်",callback_data=f"admin:field:{sid}:visible"),InlineKeyboardButton(text="အစီအစဉ် သတ်မှတ်ရန်",callback_data=f"admin:field:{sid}:sort_order")],
+            [InlineKeyboardButton(text="✏️ အမည် ပြင်ရန်",callback_data=f"admin:field:{sid}:title"),InlineKeyboardButton(text="📝 ဖော်ပြချက် ပြင်ရန်",callback_data=f"admin:field:{sid}:description")],
+            [InlineKeyboardButton(text="🏷️ အသုံးပြုခွင့် ပြောင်းရန်",callback_data=f"admin:field:{sid}:availability"),InlineKeyboardButton(text="🖼️ မျက်နှာဖုံးပုံ ပြောင်းရန်",callback_data=f"admin:field:{sid}:cover_file_id")],
+            [InlineKeyboardButton(text="👁️ ပြသရန် / ဖျောက်ရန်",callback_data=f"admin:field:{sid}:visible"),InlineKeyboardButton(text="↕️ အစီအစဉ် သတ်မှတ်ရန်",callback_data=f"admin:field:{sid}:sort_order")],
             [InlineKeyboardButton(text="➕ Season အသစ်ထည့်ရန်",callback_data=f"admin:season:add:{sid}"),InlineKeyboardButton(text="📋 Season များ",callback_data=f"admin:season:list:{sid}")],
             [InlineKeyboardButton(text="🗑 စီးရီး ဖျက်ရန်",callback_data=f"admin:delete:{sid}")],
             [InlineKeyboardButton(text="⬅️ နောက်သို့",callback_data="admin:series:0")]])
@@ -313,7 +334,7 @@ async def main():
     async def season_desc(m: Message,state: FSMContext):
         if not is_admin(m.from_user.id): return
         d=await state.get_data(); await db.add_season(d["sid"],d["season_name"],"" if m.text.strip()=="-" else m.text.strip()); await state.clear()
-        await m.answer("✅ Season သိမ်းဆည်းပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="စီးရီး စီမံရန်",callback_data=f"admin:edit:{d['sid']}")]]))
+        await m.answer("✅ Season သိမ်းဆည်းပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📚 စီးရီး စီမံရန်",callback_data=f"admin:edit:{d['sid']}")]]))
 
     @dp.callback_query(F.data.startswith("admin:season:list:"))
     async def season_list(q: CallbackQuery):
@@ -350,7 +371,7 @@ async def main():
         d=await state.get_data(); value=m.text.strip()
         description="" if value=="/clear" else (d.get("season_description","") if value=="-" else value)
         await db.update_season(d["season_id"],d["season_name"],description); await state.clear()
-        await m.answer("✅ Season အချက်အလက် ပြင်ဆင်ပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Season များ စီမံရန်",callback_data=f"admin:season:list:{d['sid']}")]]))
+        await m.answer("✅ Season အချက်အလက် ပြင်ဆင်ပြီးပါပြီ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📋 Season များ စီမံရန်",callback_data=f"admin:season:list:{d['sid']}")]]))
 
     @dp.callback_query(F.data.startswith("admin:season:move:"))
     async def season_move(q: CallbackQuery):
@@ -376,7 +397,7 @@ async def main():
     @dp.callback_query(F.data.startswith("admin:delete:"))
     async def delete_ask(q: CallbackQuery):
         if not is_admin(q.from_user.id): return await q.answer("ဝင်ရောက်ခွင့် မရှိပါ။",show_alert=True)
-        sid=int(q.data.split(":")[2]); await q.message.edit_text("ဤစီးရီးနှင့် ၎င်း၏ Season စာရင်းကို ဖျက်မည်လား။ ဖျက်ပြီးပါက ပြန်လည်ရယူ၍ မရနိုင်ပါ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="ဖျက်ရန် အတည်ပြုပါ",callback_data=f"admin:deleteconfirm:{sid}"),InlineKeyboardButton(text="မလုပ်တော့ပါ",callback_data=f"admin:edit:{sid}")]])); await q.answer()
+        sid=int(q.data.split(":")[2]); await q.message.edit_text("ဤစီးရီးနှင့် ၎င်း၏ Season စာရင်းကို ဖျက်မည်လား။ ဖျက်ပြီးပါက ပြန်လည်ရယူ၍ မရနိုင်ပါ။",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🗑️ ဖျက်ရန် အတည်ပြုပါ",callback_data=f"admin:deleteconfirm:{sid}"),InlineKeyboardButton(text="↩️ မလုပ်တော့ပါ",callback_data=f"admin:edit:{sid}")]])); await q.answer()
 
     @dp.callback_query(F.data.startswith("admin:deleteconfirm:"))
     async def delete_confirm(q: CallbackQuery):
@@ -423,7 +444,7 @@ async def main():
     finally:
         backup_task.cancel()
         try: await backup_task
-        except asyncio.မလုပ်တော့ပါledError: pass
+        except asyncio.CancelledError: pass
         await bot.session.close(); await db.close()
 
 if __name__ == "__main__": asyncio.run(main())
