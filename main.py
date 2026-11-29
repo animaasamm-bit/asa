@@ -1,284 +1,326 @@
-"""Animation by Asa - catalog bot (customer screens, startup, backups)."""
+"""Shared settings, screen rendering and access control used by main.py and admin.py."""
 from __future__ import annotations
 
-import asyncio
-import json
+import html
 import logging
+import os
+import re
 import time
-from datetime import datetime
+from dataclasses import dataclass
+from pathlib import Path
 
-from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
-from aiogram.client.default import DefaultBotProperties
+from aiogram import Bot
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, StateFilter
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, ErrorEvent, Message
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
+                           InputMediaPhoto, Message)
+from dotenv import load_dotenv
 
-import admin
 import texts as T
 from db import Database
-from emoji import EMO, parse_emoji_map
-from ui import (B, BACKUP_DIR, BACKUP_RETENTION, CONTACT_URL, DATABASE_URL, EMOJI_MAP, EMOJI_SET,
-                ADMIN_IDS, PAGE_SIZE, TOKEN, USE_CUSTOM_EMOJI, app, catalog_rows, ensure_access, esc,
-                free_rows, free_seasons_of, home_only, is_admin, member_ok, series_rows, series_text, show, show_home)
+from emoji import EMO, PLAIN
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+load_dotenv()
 log = logging.getLogger("asa_catalog")
+BASE_DIR = Path(__file__).resolve().parent
 
-router = Router(name="customer")
-SEARCH: dict[int, str] = {}  # last search text per user (for paging through results)
-
-
-class CustomerFlow(StatesGroup):
-    searching = State()
-
-
-class LeaveInputMode(BaseMiddleware):
-    """Tapping any button cancels a pending text step (e.g. 'type a series name')."""
-    KEEP = ("admin:newav:", "admin:newskip")  # buttons that belong to a running admin step
-
-    async def __call__(self, handler, event, data):
-        if not (getattr(event, "data", "") or "").startswith(self.KEEP):
-            state = data.get("state")
-            if state is not None:
-                await state.clear()
-        return await handler(event, data)
-
-
-# ---- screens -------------------------------------------------------------
-async def show_catalog(target: Message | CallbackQuery, page: int) -> None:
-    page = max(0, page)
-    items, total = await app.db.list_series(page, PAGE_SIZE)
-    if page and not items:
-        page = 0
-        items, total = await app.db.list_series(0, PAGE_SIZE)
-    await show(target, lambda: T.catalog(total), catalog_rows(items, page, total, "catalog", "c"))
+# ---- settings (environment variables) ------------------------------------
+TOKEN = os.getenv("BOT_TOKEN", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+CHANNEL_ID = os.getenv("CHANNEL_ID", "@Animationbyasa")
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/Animationbyasa")
+ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+CONTACT_URL = os.getenv("CONTACT_URL", "https://t.me/Vivan_Saikyo").strip()
+WELCOME_IMAGE = os.getenv("WELCOME_IMAGE", "file_00000000fce88207828570e564df940b.png").strip()
+EMOJI_SET = os.getenv("EMOJI_SET", "tgmacicons")
+USE_CUSTOM_EMOJI = os.getenv("USE_CUSTOM_EMOJI", "true").strip().lower() not in {"0", "false", "no", "off"}
+EMOJI_MAP = os.getenv("EMOJI_MAP", "")
+BACKUP_DIR = Path(os.getenv("BACKUP_DIR", "/app/data/backups"))
+BACKUP_RETENTION = max(1, int(os.getenv("BACKUP_RETENTION", "7")))
+PAGE_SIZE = 6
+MEMBER_CACHE_SECONDS = 300
+AVAILABILITY_CODES = ("free", "basic", "premium", "vip", "vvip", "updating")
 
 
-async def show_results(target: Message | CallbackQuery, page: int) -> None:
-    query = SEARCH.get(target.from_user.id)
-    if not query:
-        return await show_catalog(target, 0)
-    page = max(0, page)
-    items, total = await app.db.list_series(page, PAGE_SIZE, query)
-    if page and not items:
-        page = 0
-        items, total = await app.db.list_series(0, PAGE_SIZE, query)
-    if not total:
-        rows = [[B("search", T.BTN_SEARCH, "search")], [B("home", T.BTN_HOME, "home")]]
-        return await show(target, lambda: T.NO_RESULTS, rows)
-    await show(target, lambda: T.search_results(total, esc(query)), catalog_rows(items, page, total, "found", "s"))
+class App:
+    """Holds the objects created at startup (database and bot)."""
+    db: Database
+    bot: Bot
 
 
-# ---- start / help / verify / home ----------------------------------------
-@router.message(Command("start"))
-async def cmd_start(m: Message, state: FSMContext):
-    await state.clear()
-    if await ensure_access(m):
-        await show_home(m)
+app = App()
 
 
-@router.message(Command("help"))
-async def cmd_help(m: Message, state: FSMContext):
-    await state.clear()
-    await m.answer(T.HELP)
+def is_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS
 
 
-@router.callback_query(F.data == "verify")
-async def verify(q: CallbackQuery):
-    status = await app.db.upsert_member(q.from_user)
-    if status == "blocked" and not is_admin(q.from_user.id):
-        return await q.answer(T.BLOCKED, show_alert=True)
-    if is_admin(q.from_user.id) or await member_ok(q.from_user.id, force=True):
-        await q.answer(T.VERIFIED)
-        await show_home(q)
+def esc(value: str | None) -> str:
+    return html.escape(value or "", quote=False)
+
+
+# ---- buttons -------------------------------------------------------------
+@dataclass(frozen=True)
+class B:
+    """One button. role picks the icon (see emoji.py); use role="" for no icon."""
+    role: str
+    label: str
+    data: str | None = None
+    url: str | None = None
+    style: str | None = None  # "primary" (blue) | "success" (green) | "danger" (red); needs Bot API 9.4
+
+
+def render(rows: list[list[B]], plain: bool = False) -> InlineKeyboardMarkup:
+    keyboard = []
+    for row in rows:
+        line = []
+        for b in row:
+            target = {"url": b.url} if b.url else {"callback_data": b.data or "noop"}
+            icon = None if (plain or not b.role) else EMO.icon(b.role)
+            if b.style and not plain:
+                target = {**target, "style": b.style}
+            if icon:
+                line.append(InlineKeyboardButton(text=b.label, icon_custom_emoji_id=icon, **target))
+            else:
+                prefix = EMO.plain(b.role) if b.role else ""
+                line.append(InlineKeyboardButton(text=f"{prefix} {b.label}".strip(), **target))
+        keyboard.append(line)
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def home_rows(admin: bool) -> list[list[B]]:
+    rows = [[B("catalog", T.BTN_CATALOG, "catalog:0", style="primary")],
+            [B("search", T.BTN_SEARCH, "search"), B("packages", T.BTN_PACKAGES, "packages")],
+            [B("account", T.BTN_ACCOUNT, "account")]]
+    if admin:
+        rows.append([B("admin", "Admin panel", "admin")])
+    return rows
+
+
+def home_only() -> list[list[B]]:
+    return [[B("home", T.BTN_HOME, "home")]]
+
+
+def _col(row, key, default=None):
+    try:
+        value = row[key]
+    except (KeyError, IndexError):
+        return default
+    return default if value is None else value
+
+
+def series_button(r, origin: str, page: int) -> B:
+    avail, allp, free = r["availability"], bool(_col(r, "all_packages", False)), int(_col(r, "free_count", 0))
+    return B(T.series_icon_role(avail, allp, free), f"{r['title']} · {T.series_tag(avail, allp, free)}",
+             f"series:{r['id']}:{origin}:{page}")
+
+
+def catalog_rows(items, page: int, total: int, prefix: str, origin: str) -> list[list[B]]:
+    """prefix: callback name used for paging ('catalog' or 'found'); origin: 'c' or 's'."""
+    rows = [[series_button(r, origin, page)] for r in items]
+    pages = max(1, -(-total // PAGE_SIZE))
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(B("prev", T.BTN_PREV, f"{prefix}:{page - 1}"))
+        nav.append(B("", f"{page + 1}/{pages}", "noop"))
+        if page + 1 < pages:
+            nav.append(B("next", T.BTN_NEXT, f"{prefix}:{page + 1}"))
+        rows.append(nav)
+    rows.append([B("home", T.BTN_HOME, "home")])
+    return rows
+
+
+def free_seasons_of(row, seasons) -> list:
+    """Seasons users can watch for free: all of them if the series itself is FREE, otherwise those marked free."""
+    if row["availability"] == "free":
+        return list(seasons)
+    return [s for s in seasons if _col(s, "access", "paid") == "free"]
+
+
+def series_rows(sid: int, origin: str, page: int, admin: bool, free_seasons: list) -> list[list[B]]:
+    back = f"{'found' if origin == 's' else 'catalog'}:{page}"
+    rows: list[list[B]] = []
+    if free_seasons:
+        linked = [s for s in free_seasons if _col(s, "watch_url")]
+        if len(free_seasons) == 1 and linked:  # one free season with a link: open it directly
+            rows.append([B("watch", T.BTN_WATCH_FREE, url=linked[0]["watch_url"], style="success")])
+        else:
+            rows.append([B("watch", T.BTN_WATCH_FREE, f"free:{sid}:{origin}:{page}", style="success")])
+    if admin:
+        rows.append([B("edit", "Manage this series", f"admin:edit:{sid}")])
+    rows.append([B("back", T.BTN_BACK, back), B("home", T.BTN_HOME, "home")])
+    return rows
+
+
+def free_rows(sid: int, origin: str, page: int, linked: list) -> list[list[B]]:
+    rows = [[B("watch", s["season_name"], url=s["watch_url"], style="success")] for s in linked]
+    rows.append([B("back", T.BTN_BACK, f"series:{sid}:{origin}:{page}"), B("home", T.BTN_HOME, "home")])
+    return rows
+
+
+# ---- series card text ----------------------------------------------------
+def _visible_len(text: str) -> int:
+    return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
+
+
+def series_text(row, seasons, for_photo: bool) -> str:
+    """Series card. With a cover photo the text is a caption (max 1024 chars), so it is shortened to fit."""
+    whole_free = row["availability"] == "free"
+    free_list = free_seasons_of(row, seasons)
+    free_ids = {s["id"] for s in free_list}
+    free_names = [] if whole_free else [esc(s["season_name"]) for s in free_list]
+    title = esc(row["title"])
+    desc = (row["description"] or "").strip()
+    text = ""
+    for cap in ((20, 12, 6) if for_photo else (60,)):
+        shown = seasons[:cap]
+        lines = [T.season_line(esc(s["season_name"]), s["id"] in free_ids,
+                               "" if for_photo else EMO.rich(s["description"] or "")) for s in shown]
+        if len(seasons) > cap:
+            lines.append("…")
+        for limit in ((500, 250, 100, 0) if for_photo else (3000,)):
+            if not desc:
+                desc_html = T.NO_DESC
+            elif limit == 0:
+                desc_html = ""
+            else:
+                desc_html = EMO.rich(desc[:limit].rstrip() + ("…" if len(desc) > limit else ""))
+            text = T.series_card(title, desc_html, row["availability"], bool(_col(row, "all_packages", False)),
+                                 free_names, whole_free, lines)
+            if not for_photo or _visible_len(text) <= 1000:
+                return text
+    return text
+
+
+# ---- showing a screen ----------------------------------------------------
+async def _deliver(target: Message | CallbackQuery, text: str, kb, photo):
+    msg = target.message if isinstance(target, CallbackQuery) else None
+    if not isinstance(msg, Message):  # fresh /start, or a very old (inaccessible) message
+        chat_id = target.from_user.id
+        if photo is not None:
+            return await app.bot.send_photo(chat_id, photo, caption=text, reply_markup=kb)
+        return await app.bot.send_message(chat_id, text, reply_markup=kb)
+    if photo is not None and msg.photo:
+        return await msg.edit_media(InputMediaPhoto(media=photo, caption=text, parse_mode=ParseMode.HTML),
+                                    reply_markup=kb)
+    if photo is None and not msg.photo:
+        return await msg.edit_text(text, reply_markup=kb)
+    # text <-> photo cannot be edited in place: send the new screen, then remove the old one
+    if photo is not None:
+        sent = await msg.answer_photo(photo, caption=text, reply_markup=kb)
     else:
-        await q.answer(T.NOT_JOINED, show_alert=True)
-
-
-@router.callback_query(F.data == "home")
-async def home(q: CallbackQuery):
-    if await ensure_access(q):
-        await show_home(q)
-        await q.answer()
-
-
-@router.callback_query(F.data == "noop")
-async def noop(q: CallbackQuery):
-    await q.answer()
-
-
-# ---- catalog / search / series ------------------------------------------
-@router.callback_query(F.data.startswith("catalog:"))
-async def catalog(q: CallbackQuery):
-    if not await ensure_access(q):
-        return
-    await show_catalog(q, int(q.data.split(":")[1]))
-    await q.answer()
-
-
-@router.callback_query(F.data.startswith("found:"))
-async def found(q: CallbackQuery):
-    if not await ensure_access(q):
-        return
-    await show_results(q, int(q.data.split(":")[1]))
-    await q.answer()
-
-
-@router.callback_query(F.data == "search")
-async def search_start(q: CallbackQuery, state: FSMContext):
-    if not await ensure_access(q):
-        return
-    await state.set_state(CustomerFlow.searching)
-    await show(q, T.search_prompt, home_only())
-    await q.answer()
-
-
-@router.message(StateFilter(CustomerFlow.searching), F.text, ~F.text.startswith("/"))
-async def search_text(m: Message, state: FSMContext):
-    await state.clear()
-    if not await ensure_access(m):
-        return
-    SEARCH[m.from_user.id] = m.text.strip()[:60]
-    await show_results(m, 0)
-
-
-@router.callback_query(F.data.startswith("series:"))
-async def show_series(q: CallbackQuery):
-    if not await ensure_access(q):
-        return
-    _, sid, origin, page = q.data.split(":")
-    row = await app.db.get_series(int(sid))
-    if not row or (not row["visible"] and not is_admin(q.from_user.id)):
-        return await q.answer(T.NOT_AVAILABLE, show_alert=True)
-    seasons = await app.db.seasons(int(sid))
-    photo = row["cover_file_id"] or None
-    rows = series_rows(int(sid), origin, int(page), is_admin(q.from_user.id), free_seasons_of(row, seasons))
-    await show(q, lambda: series_text(row, seasons, photo is not None), rows, photo=photo)
-    await q.answer()
-
-
-@router.callback_query(F.data.startswith("free:"))
-async def show_free(q: CallbackQuery):
-    """The 'Watch Free Season' button: one link per free season."""
-    if not await ensure_access(q):
-        return
-    _, sid, origin, page = q.data.split(":")
-    row = await app.db.get_series(int(sid))
-    if not row or (not row["visible"] and not is_admin(q.from_user.id)):
-        return await q.answer(T.NOT_AVAILABLE, show_alert=True)
-    free = free_seasons_of(row, await app.db.seasons(int(sid)))
-    linked = [s for s in free if s["watch_url"]]
-    if not linked:
-        return await q.answer(T.NO_FREE_LINK, show_alert=True)
-    missing = [esc(s["season_name"]) for s in free if not s["watch_url"]]
-    await show(q, lambda: T.free_seasons_screen(esc(row["title"]), missing), free_rows(int(sid), origin, int(page), linked))
-    await q.answer()
-
-
-# ---- packages / account --------------------------------------------------
-@router.callback_query(F.data == "packages")
-async def packages(q: CallbackQuery):
-    if not await ensure_access(q):
-        return
-    rows = ([[B("contact", T.BTN_CONTACT, url=CONTACT_URL, style="primary")]] if CONTACT_URL else []) + home_only()
-    included = await app.db.all_package_series()
-    titles = [r["title"] for r in included[:12]]
-    await show(q, lambda: T.packages(titles, max(0, len(included) - 12)), rows)
-    await q.answer()
-
-
-@router.callback_query(F.data == "account")
-async def account(q: CallbackQuery):
-    if not await ensure_access(q):
-        return
-    member, purchases, entitlements = await app.db.account_overview(q.from_user.id)
-    bought = [f"• {p['package_code']} — {p['amount_mmk']:,} MMK ({T.purchase_status(p['status'])})" for p in purchases]
-    owned = [f"• {esc(e['entitlement_key'])}" for e in entitlements]
-    joined = f"{member['joined_at']:%Y-%m-%d}"
-    await show(q, lambda: T.account(q.from_user.id, joined, bought, owned), home_only())
-    await q.answer()
-
-
-# ---- anything else -------------------------------------------------------
-@router.callback_query(F.data.startswith("admin"))
-async def not_admin(q: CallbackQuery):
-    await q.answer(T.NO_ACCESS, show_alert=True)
-
-
-@router.message()
-async def fallback(m: Message, state: FSMContext):
-    await state.clear()
-    if await ensure_access(m):
-        await show_home(m)
-
-
-async def on_error(event: ErrorEvent):
-    log.error("Unhandled error", exc_info=event.exception)
-    update = event.update
+        sent = await msg.answer(text, reply_markup=kb)
     try:
-        if update.callback_query:
-            await update.callback_query.answer(T.ERROR, show_alert=True)
-        elif update.message:
-            await update.message.answer(T.ERROR)
-    except Exception:
+        await msg.delete()
+    except TelegramBadRequest:
         pass
-    return True
+    return sent
 
 
-# ---- backups -------------------------------------------------------------
-async def automatic_backup_loop(db: Database):
-    """Write a portable JSON backup to the persistent volume once a day."""
-    while True:
+async def show(target: Message | CallbackQuery, text_fn, rows: list[list[B]] | None = None, photo=None):
+    """Show one screen in place of the current one.
+
+    text_fn is a function returning the HTML text (so it can be rebuilt with normal emoji).
+    Tries premium emoji first; if Telegram refuses, retries with normal emoji, then without the photo.
+    """
+    attempts = []
+    if EMO.enabled:
+        attempts.append((False, photo is not None))
+    attempts.append((True, photo is not None))
+    if photo is not None:
+        attempts.append((True, False))
+    last: Exception | None = None
+    for plain, with_photo in attempts:
+        token = PLAIN.set(plain)
         try:
-            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-            existing = sorted(BACKUP_DIR.glob("asa_catalog_backup_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-            # After a restart, skip if a fresh backup already exists (keeps good backups from being rotated out).
-            if not existing or time.time() - existing[0].stat().st_mtime > 6 * 3600:
-                payload = await db.export_data()
-                target = BACKUP_DIR / f"asa_catalog_backup_{datetime.now():%Y%m%d_%H%M%S}.json"
-                target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-                for old in sorted(BACKUP_DIR.glob("asa_catalog_backup_*.json"), key=lambda p: p.stat().st_mtime,
-                                  reverse=True)[BACKUP_RETENTION:]:
-                    old.unlink(missing_ok=True)
-                log.info("Automatic database backup saved: %s", target)
-        except Exception:
-            log.exception("Automatic database backup failed")
-        await asyncio.sleep(24 * 60 * 60)
+            text = text_fn()
+            kb = render(rows, plain) if rows else None
+            return await _deliver(target, text, kb, photo if with_photo else None)
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return None
+            last = exc
+            log.warning("Could not show screen (plain=%s, photo=%s): %s", plain, with_photo, exc)
+        finally:
+            PLAIN.reset(token)
+    assert last is not None
+    raise last
 
 
-async def main():
-    if not TOKEN or not DATABASE_URL:
-        raise RuntimeError("BOT_TOKEN and DATABASE_URL must be configured in environment variables")
-    app.db = Database(DATABASE_URL)
-    await app.db.connect()
-    app.bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    if USE_CUSTOM_EMOJI:
-        manual = parse_emoji_map(EMOJI_MAP)
-        try:  # choices saved from the chat with /setemoji win over the environment variable
-            manual.update(parse_emoji_map(await app.db.get_setting("emoji_map") or ""))
-        except Exception:
-            log.exception("Could not read saved emoji choices")
-        await EMO.load(app.bot, EMOJI_SET, manual)
-    dp = Dispatcher()
-    dp.callback_query.outer_middleware(LeaveInputMode())
-    dp.errors.register(on_error)
-    dp.include_router(admin.setup(ADMIN_IDS))  # admin first, then customers
-    dp.include_router(router)
-    backup_task = asyncio.create_task(automatic_backup_loop(app.db))
+# ---- welcome screen ------------------------------------------------------
+_welcome_file_id: str | None = None
+
+
+def welcome_photo():
+    """Telegram file_id once uploaded, otherwise the local file. None if the file is missing."""
+    if _welcome_file_id:
+        return _welcome_file_id
+    path = Path(WELCOME_IMAGE)
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    if path.is_file():
+        return FSInputFile(path)
+    log.warning("Welcome image not found at %s - showing the welcome text without a picture.", path)
+    return None
+
+
+async def _show_welcome(target, text_fn, rows) -> None:
+    global _welcome_file_id
+    sent = await show(target, text_fn, rows, photo=welcome_photo())
+    if not _welcome_file_id and isinstance(sent, Message) and sent.photo:
+        _welcome_file_id = sent.photo[-1].file_id  # re-use instead of uploading again
+
+
+async def show_home(target: Message | CallbackQuery) -> None:
+    await _show_welcome(target, T.welcome, home_rows(is_admin(target.from_user.id)))
+
+
+async def show_gate(target: Message | CallbackQuery) -> None:
+    rows = [[B("join", T.BTN_JOIN, url=CHANNEL_URL, style="primary")], [B("verify", T.BTN_VERIFY, "verify", style="success")]]
+    await _show_welcome(target, T.gate, rows)
+
+
+# ---- access control ------------------------------------------------------
+_member_cache: dict[int, float] = {}
+
+
+async def member_ok(uid: int, force: bool = False) -> bool:
+    """Is the user in the required channel? A positive answer is cached for a few minutes."""
+    now = time.monotonic()
+    if not force and _member_cache.get(uid, 0.0) > now:
+        return True
     try:
-        log.info("Catalog bot starting; admins=%s; premium emoji=%s", len(ADMIN_IDS), EMO.enabled)
-        await dp.start_polling(app.bot, allowed_updates=dp.resolve_used_update_types())
-    finally:
-        backup_task.cancel()
-        try:
-            await backup_task
-        except asyncio.CancelledError:
-            pass
-        await app.bot.session.close()
-        await app.db.close()
+        member = await app.bot.get_chat_member(CHANNEL_ID, uid)
+        status = str(getattr(member.status, "value", member.status))
+        ok = status in {"member", "administrator", "creator"} or (
+            status == "restricted" and getattr(member, "is_member", False))
+    except Exception as exc:  # if Telegram cannot confirm, access stays locked
+        log.warning("Membership check failed for %s: %s", uid, exc)
+        return False
+    await app.db.set_verified(uid, ok)
+    if ok:
+        _member_cache[uid] = now + MEMBER_CACHE_SECONDS
+    else:
+        _member_cache.pop(uid, None)
+    return ok
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+async def ensure_access(event: Message | CallbackQuery) -> bool:
+    """True if the user may continue. Otherwise the right screen (gate / blocked) has been shown."""
+    user = event.from_user
+    status = await app.db.upsert_member(user)
+    if is_admin(user.id):
+        return True
+    if status == "blocked":
+        if isinstance(event, CallbackQuery):
+            await event.answer(T.BLOCKED, show_alert=True)
+        else:
+            await event.answer(T.BLOCKED)
+        return False
+    if await member_ok(user.id):
+        return True
+    await show_gate(event)
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+    return False
