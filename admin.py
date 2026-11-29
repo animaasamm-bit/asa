@@ -2,18 +2,19 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from pathlib import Path
 
 import asyncpg
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, StateFilter
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
-from emoji import EMO
+from emoji import EMO, ROLES, parse_emoji_map
 from ui import (AVAILABILITY_CODES, B, PAGE_SIZE, app, esc, show, show_home)
 
 E = EMO.tag
@@ -32,6 +33,7 @@ class AdminFlow(StatesGroup):
     season_description = State()
     season_edit_name = State()
     season_edit_description = State()
+    season_link = State()
     import_file = State()
 
 
@@ -51,6 +53,7 @@ def t_admin() -> str:
 def admin_rows() -> list[list[B]]:
     return [[B("catalog", "Manage series", "admin:series:0")],
             [B("add", "Add series", "admin:add")],
+            [B("all", "Included in all packages", "admin:allpk:0")],
             [B("export", "Export database", "admin:export"), B("import", "Import database", "admin:import")],
             [B("home", "Home", "home")]]
 
@@ -60,16 +63,32 @@ async def prompt(target, text: str, back: str, extra: list[list[B]] | None = Non
     await show(target, lambda: text, rows)
 
 
+def clean_url(value: str) -> str | None:
+    """Accepts https://..., t.me/..., or @channel; returns a full https URL or None."""
+    v = value.strip()
+    if v.startswith("@") and len(v) > 1:
+        v = "https://t.me/" + v[1:]
+    elif v.lower().startswith("t.me/"):
+        v = "https://" + v
+    return v if re.fullmatch(r"https?://\S+", v) else None
+
+
 async def open_edit(target, sid: int, notice: str = "") -> None:
     row = await app.db.get_series(sid)
     if not row:
         await show(target, lambda: "Series not found.", [[B("back", "Back", "admin:series:0")]])
         return
+    seasons = await app.db.seasons(sid)
+    free_names = [x["season_name"] for x in seasons if x["access"] == "free"]
+    all_pk = bool(row["all_packages"])
 
     def text() -> str:
         head = f"{notice}\n\n" if notice else ""
+        free = "every season (availability is FREE)" if row["availability"] == "free" else (", ".join(esc(n) for n in free_names) or "none")
         return (f"{head}{E('edit')} <b>{esc(row['title'])}</b>\n\n"
                 f"Availability: {AV_EN[row['availability']]}\n"
+                f"Included in all packages: {'Yes' if all_pk else 'No'}\n"
+                f"Free seasons: {free}\n"
                 f"Visible to users: {'Yes' if row['visible'] else 'No'}\n"
                 f"Cover image: {'Yes' if row['cover_file_id'] else 'No'}\n"
                 f"Sort order: {row['sort_order']}")
@@ -77,10 +96,13 @@ async def open_edit(target, sid: int, notice: str = "") -> None:
     rows = [
         [B("edit", "Edit title", f"admin:field:{sid}:title"), B("edit", "Edit description", f"admin:field:{sid}:description")],
         [B("series", "Availability", f"admin:av:{sid}"), B("series", "Change cover", f"admin:field:{sid}:cover_file_id")],
+        [B("all", "All packages: ON — tap to turn off" if all_pk else "All packages: OFF — tap to turn on",
+           f"admin:allpkt:{sid}:e", style="success" if all_pk else None)],
+        [B("free", "Free / paid seasons", f"admin:free:{sid}")],
+        [B("add", "Add season", f"admin:season:add:{sid}"), B("seasons", "Seasons", f"admin:season:list:{sid}")],
         [B("eye", "Hide from users" if row["visible"] else "Show to users", f"admin:toggle:{sid}"),
          B("up", "Sort order", f"admin:field:{sid}:sort_order")],
-        [B("add", "Add season", f"admin:season:add:{sid}"), B("seasons", "Seasons", f"admin:season:list:{sid}")],
-        [B("delete", "Delete series", f"admin:delete:{sid}")],
+        [B("delete", "Delete series", f"admin:delete:{sid}", style="danger")],
         [B("back", "Back", "admin:series:0")],
     ]
     await show(target, text, rows)
@@ -88,33 +110,92 @@ async def open_edit(target, sid: int, notice: str = "") -> None:
 
 async def open_seasons(target, sid: int, notice: str = "") -> None:
     seasons = await app.db.seasons(sid)
-    rows = [[B("seasons", s["season_name"], f"admin:season:view:{sid}:{s['id']}")] for s in seasons]
-    rows.append([B("add", "Add season", f"admin:season:add:{sid}")])
+    rows = [[B("free" if x["access"] == "free" else "paid",
+               f"{x['season_name']} · {'FREE' if x['access'] == 'free' else 'PAID'}",
+               f"admin:season:view:{sid}:{x['id']}")] for x in seasons]
+    rows.append([B("add", "Add season", f"admin:season:add:{sid}"), B("free", "Free / paid", f"admin:free:{sid}")])
     rows.append([B("back", "Back", f"admin:edit:{sid}")])
     head = f"{notice}\n\n" if notice else ""
-    text = f"{head}{E('seasons')} <b>Seasons</b>\n" + ("Tap a season to edit, reorder or delete it." if seasons else "No seasons yet.")
+    text = f"{head}{E('seasons')} <b>Seasons</b>\n" + ("Tap a season to edit it, set its watch link, or change FREE / PAID." if seasons else "No seasons yet.")
     await show(target, lambda: text, rows)
 
 
 async def open_season(target, sid: int, season_id: int, notice: str = "") -> None:
     seasons = await app.db.seasons(sid)
-    ids = [s["id"] for s in seasons]
+    ids = [x["id"] for x in seasons]
     if season_id not in ids:
         await open_seasons(target, sid, "Season not found.")
         return
     season = seasons[ids.index(season_id)]
     position = ids.index(season_id) + 1
+    is_free = season["access"] == "free"
     head = f"{notice}\n\n" if notice else ""
 
     def text() -> str:
         desc = EMO.rich(season["description"]) if season["description"] else "(no description)"
+        link = f"<code>{esc(season['watch_url'])}</code>" if season["watch_url"] else "not set"
         return (f"{head}{E('seasons')} <b>{esc(season['season_name'])}</b>\n{desc}\n\n"
+                f"Access: {E('free') + ' FREE' if is_free else E('paid') + ' PAID'}\n"
+                f"Watch link: {link}\n"
                 f"Position {position} of {len(ids)}")
 
-    rows = [[B("edit", "Edit", f"admin:season:edit:{sid}:{season_id}"), B("delete", "Delete", f"admin:season:del:{sid}:{season_id}")],
+    rows = [[B("paid" if is_free else "free", "Make it PAID" if is_free else "Make it FREE",
+               f"admin:season:acc:{sid}:{season_id}", style=None if is_free else "success")],
+            [B("link", "Set watch link", f"admin:season:link:{sid}:{season_id}")],
+            [B("edit", "Edit", f"admin:season:edit:{sid}:{season_id}"), B("delete", "Delete", f"admin:season:del:{sid}:{season_id}", style="danger")],
             [B("up", "Move up", f"admin:season:move:{sid}:{season_id}:up"), B("down", "Move down", f"admin:season:move:{sid}:{season_id}:down")],
             [B("back", "Back", f"admin:season:list:{sid}")]]
     await show(target, text, rows)
+
+
+async def open_free(target, sid: int, notice: str = "") -> None:
+    """Quick screen to decide which seasons of a series are FREE."""
+    row = await app.db.get_series(sid)
+    seasons = await app.db.seasons(sid)
+    if not row:
+        return await show(target, lambda: "Series not found.", [[B("back", "Back", "admin:series:0")]])
+    head = f"{notice}\n\n" if notice else ""
+    if not seasons:
+        return await show(target, lambda: f"{head}Add seasons first, then choose which ones are free.",
+                          [[B("add", "Add season", f"admin:season:add:{sid}")], [B("back", "Back", f"admin:edit:{sid}")]])
+    note = ("\n\nNote: this series' availability is FREE, so every season is free for users. "
+            "Change its Availability to a paid level to make some seasons paid." if row["availability"] == "free" else "")
+    rows = [[B("free" if x["access"] == "free" else "paid",
+               f"{x['season_name']} — {'FREE' if x['access'] == 'free' else 'PAID'}",
+               f"admin:freetoggle:{sid}:{x['id']}", style="success" if x["access"] == "free" else None)] for x in seasons]
+    rows.append([B("ok", "Only the first season is free", f"admin:freefirst:{sid}")])
+    rows.append([B("paid", "All seasons paid", f"admin:freenone:{sid}")])
+    rows.append([B("back", "Back", f"admin:edit:{sid}")])
+    text = f"{head}{E('free')} <b>Free / paid seasons</b>\n{esc(row['title'])}\n\nTap a season to switch it between FREE and PAID.{note}"
+    await show(target, lambda: text, rows)
+
+
+ALLPK_PAGE = 8
+
+
+async def open_allpk(target, page: int, notice: str = "") -> None:
+    """Pick which series are included in every package."""
+    page = max(0, page)
+    items, total = await app.db.list_series(page, ALLPK_PAGE, include_hidden=True)
+    if page and not items:
+        page = 0
+        items, total = await app.db.list_series(0, ALLPK_PAGE, include_hidden=True)
+    rows = [[B("ok" if r["all_packages"] else "off", r["title"], f"admin:allpkt:{r['id']}:{page}",
+               style="success" if r["all_packages"] else None)] for r in items]
+    pages = max(1, -(-total // ALLPK_PAGE))
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(B("prev", "Prev", f"admin:allpk:{page - 1}"))
+        nav.append(B("", f"{page + 1}/{pages}", "noop"))
+        if page + 1 < pages:
+            nav.append(B("next", "Next", f"admin:allpk:{page + 1}"))
+        rows.append(nav)
+    rows.append([B("back", "Back", "admin")])
+    head = f"{notice}\n\n" if notice else ""
+    text = (f"{head}{E('all')} <b>Included in all packages</b>\n"
+            "Series marked with ✅ are included in BASIC, PREMIUM, VIP and VVIP. Tap a series to switch it on or off.")
+    await show(target, lambda: text, rows)
 
 
 # ---- leaving a flow with a command --------------------------------------
@@ -130,28 +211,130 @@ async def admin_cmd(m: Message, state: FSMContext):
     await show(m, t_admin, admin_rows())
 
 
+def _chunks(lines: list[str], size: int):
+    for i in range(0, len(lines), size):
+        yield "\n".join(lines[i:i + size])
+
+
 @router.message(Command("emojis"))
 async def emoji_preview(m: Message):
-    """Shows the premium emoji set with numbers, and which emoji each button/heading uses."""
+    """Shows which Premium emoji each button/heading uses, and the whole set with numbers."""
     if not EMO.enabled:
         await m.answer("Premium emoji are not active. Check EMOJI_SET, and that USE_CUSTOM_EMOJI is not false. "
                        "The bot logs the reason at startup.")
         return
-    await m.answer(f"<b>Emoji set:</b> {esc(EMO.set_name)} · {len(EMO.ids)} emoji\n\n"
-                   "<b>Currently used:</b>\n" + EMO.role_summary() +
-                   "\n\nTo choose a different one, set EMOJI_MAP, for example: <code>home=12,search=7</code>")
-    lines = EMO.preview_lines()
     try:
-        for i in range(0, len(lines), 40):
-            await m.answer("\n".join(lines[i:i + 40]))
+        await m.answer(f"<b>Emoji set:</b> {esc(EMO.set_name)} · {len(EMO.ids)} emoji\n\n"
+                       "<b>How to change one:</b> look at the numbered list below, then send e.g.\n"
+                       "<code>/setemoji home 12 search 7 back 3</code>\n"
+                       "Use <code>/setemoji home reset</code> to go back to automatic. Changes apply immediately.")
+        for block in _chunks(EMO.role_lines(), 25):
+            await m.answer("<b>Currently used</b>\n" + block)
+        lines = EMO.preview_lines()
+        await m.answer("<b>The set (number, emoji):</b>")
+        for block in _chunks(lines, 40):
+            await m.answer(block)
     except TelegramBadRequest as exc:
         await m.answer(f"Telegram did not accept premium emoji in messages: {esc(str(exc))}\n"
                        "Make sure the account that owns this bot (in BotFather) has Telegram Premium.")
 
 
+@router.message(Command("setemoji"))
+async def set_emoji(m: Message, command: CommandObject):
+    """/setemoji home 12 search 7  - choose the Premium emoji (by number from /emojis) for a role."""
+    if not EMO.enabled:
+        return await m.answer("Premium emoji are not active, so there is nothing to set. Check EMOJI_SET.")
+    pairs = re.findall(r"([a-z_]+)\s*[= ]\s*(\d+|reset)", (command.args or "").lower())
+    if not pairs:
+        return await m.answer("Usage: <code>/setemoji home 12 search 7</code>\n"
+                              "Numbers come from /emojis. Roles: " + ", ".join(f"<code>{r}</code>" for r in ROLES))
+    done, bad = [], []
+    saved = parse_emoji_map(await app.db.get_setting("emoji_map") or "")  # only choices made from the chat
+    for role, value in pairs:
+        number = None if value == "reset" else int(value)
+        if EMO.assign(role, number):
+            done.append(f"{role} {value}")
+            if number is None:
+                saved.pop(role, None)
+            else:
+                saved[role] = number
+        else:
+            bad.append(f"{role} {value}")
+    if done:
+        await app.db.set_setting("emoji_map", ",".join(f"{r}={n}" for r, n in saved.items()))
+    lines = []
+    for item in done:
+        role = item.split()[0]
+        number = EMO.role_index.get(role)
+        icon = f'<tg-emoji emoji-id="{EMO.ids[number - 1]}">{EMO.plain(role)}</tg-emoji>' if number else EMO.plain(role)
+        lines.append(f"{icon} {role} → " + (f"#{number}" if number else "automatic / normal emoji"))
+    text = ("Saved:\n" + "\n".join(lines)) if lines else ""
+    if bad:
+        text += ("\n\n" if text else "") + "Not understood (unknown role or number out of range): " + ", ".join(esc(b) for b in bad)
+    try:
+        await m.answer(text)
+    except TelegramBadRequest:
+        await m.answer(re.sub(r"<[^>]+>", "", text))
+
+
 @router.callback_query(F.data == "admin")
 async def admin_home(q: CallbackQuery):
     await show(q, t_admin, admin_rows())
+    await q.answer()
+
+
+# ---- all packages / free seasons -----------------------------------------
+@router.callback_query(F.data.startswith("admin:allpk:"))
+async def allpk_open(q: CallbackQuery):
+    await open_allpk(q, int(q.data.split(":")[2]))
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("admin:allpkt:"))
+async def allpk_toggle(q: CallbackQuery):
+    _, _, sid, where = q.data.split(":")
+    row = await app.db.get_series(int(sid))
+    if not row:
+        return await q.answer("Not found", show_alert=True)
+    await app.db.update_series(int(sid), "all_packages", not row["all_packages"])
+    if where == "e":
+        await open_edit(q, int(sid), "✅ Updated.")
+    else:
+        await open_allpk(q, int(where))
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("admin:free:"))
+async def free_open(q: CallbackQuery):
+    await open_free(q, int(q.data.split(":")[2]))
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("admin:freetoggle:"))
+async def free_toggle(q: CallbackQuery):
+    _, _, sid, season_id = q.data.split(":")
+    season = await app.db.get_season(int(season_id))
+    if not season:
+        return await q.answer("Season not found", show_alert=True)
+    await app.db.update_season_field(int(season_id), "access", "paid" if season["access"] == "free" else "free")
+    await open_free(q, int(sid))
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("admin:freefirst:"))
+async def free_first(q: CallbackQuery):
+    sid = int(q.data.split(":")[2])
+    seasons = await app.db.seasons(sid)
+    await app.db.set_free_seasons(sid, [seasons[0]["id"]] if seasons else [])
+    await open_free(q, sid, "✅ Only the first season is free now.")
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("admin:freenone:"))
+async def free_none(q: CallbackQuery):
+    sid = int(q.data.split(":")[2])
+    await app.db.set_free_seasons(sid, [])
+    await open_free(q, sid, "✅ All seasons are paid now.")
     await q.answer()
 
 
@@ -436,10 +619,47 @@ async def season_move(q: CallbackQuery):
     await q.answer()
 
 
+@router.callback_query(F.data.startswith("admin:season:acc:"))
+async def season_access(q: CallbackQuery):
+    _, _, _, sid, season_id = q.data.split(":")
+    season = await app.db.get_season(int(season_id))
+    if not season:
+        return await q.answer("Season not found", show_alert=True)
+    await app.db.update_season_field(int(season_id), "access", "paid" if season["access"] == "free" else "free")
+    await open_season(q, int(sid), int(season_id), "✅ Access updated.")
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("admin:season:link:"))
+async def season_link_start(q: CallbackQuery, state: FSMContext):
+    _, _, _, sid, season_id = q.data.split(":")
+    await state.set_state(AdminFlow.season_link)
+    await state.update_data(sid=int(sid), season_id=int(season_id))
+    await prompt(q, "Send the link where users watch this season, for example a post in your channel "
+                    "(https://t.me/Animationbyasa/123). Send - to remove the link.",
+                 f"admin:season:view:{sid}:{season_id}")
+    await q.answer()
+
+
+@router.message(StateFilter(AdminFlow.season_link), F.text)
+async def season_link_save(m: Message, state: FSMContext):
+    data = await state.get_data()
+    value = m.text.strip()
+    if value == "-":
+        url = None
+    else:
+        url = clean_url(value)
+        if not url:
+            return await m.answer("That does not look like a link. Send something like https://t.me/Animationbyasa/123, or - to remove it.")
+    await app.db.update_season_field(data["season_id"], "watch_url", url)
+    await state.clear()
+    await open_season(m, data["sid"], data["season_id"], "✅ Watch link saved." if url else "✅ Watch link removed.")
+
+
 @router.callback_query(F.data.startswith("admin:season:del:"))
 async def season_delete_ask(q: CallbackQuery):
     _, _, _, sid, season_id = q.data.split(":")
-    rows = [[B("delete", "Yes, delete", f"admin:season:delok:{sid}:{season_id}"),
+    rows = [[B("delete", "Yes, delete", f"admin:season:delok:{sid}:{season_id}", style="danger"),
              B("back", "Cancel", f"admin:season:view:{sid}:{season_id}")]]
     await show(q, lambda: f"{E('warn')} Delete this season? This cannot be undone.", rows)
     await q.answer()
@@ -457,7 +677,7 @@ async def season_delete(q: CallbackQuery):
 @router.callback_query(F.data.startswith("admin:delete:"))
 async def delete_ask(q: CallbackQuery):
     sid = int(q.data.split(":")[2])
-    rows = [[B("delete", "Yes, delete", f"admin:deleteconfirm:{sid}"), B("back", "Cancel", f"admin:edit:{sid}")]]
+    rows = [[B("delete", "Yes, delete", f"admin:deleteconfirm:{sid}", style="danger"), B("back", "Cancel", f"admin:edit:{sid}")]]
     await show(q, lambda: f"{E('warn')} Delete this series and all its seasons? This cannot be undone.", rows)
     await q.answer()
 
@@ -514,4 +734,3 @@ async def import_file(m: Message, state: FSMContext):
 @router.message(StateFilter(AdminFlow))
 async def unexpected_input(m: Message):
     await m.answer("That is not what I was waiting for. Send the requested item, or tap Cancel on the message above.")
-
