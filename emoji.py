@@ -18,30 +18,57 @@ log = logging.getLogger("asa_catalog")
 # role -> candidate normal emoji. The first one is the fallback that is always shown
 # when no premium emoji is available. Others are tried when matching the emoji set.
 ROLES: dict[str, tuple[str, ...]] = {
-    "series": ("🎬", "🎥", "🍿"),
-    "catalog": ("📚", "📖", "🗂"),
-    "search": ("🔎", "🔍"),
-    "packages": ("📦", "🎁"),
-    "account": ("👤", "🙂", "😀"),
-    "admin": ("🛠", "⚙️", "🔧"),
+    # navigation
     "home": ("🏠", "🏡"),
     "back": ("⬅️", "◀️", "↩️"),
     "prev": ("⬅️", "◀️"),
     "next": ("➡️", "▶️"),
+    "up": ("⬆️", "🔼"),
+    "down": ("⬇️", "🔽"),
+    # main menu / screens
+    "series": ("🎬", "🎥", "🍿", "📺"),
+    "catalog": ("📚", "📖", "🗂", "📁"),
+    "search": ("🔎", "🔍"),
+    "packages": ("📦", "🎁", "🛍"),
+    "account": ("👤", "👥", "🙂", "🧑", "🪪"),
+    "admin": ("🛠", "⚙️", "🔧"),
     "join": ("📢", "📣"),
-    "verify": ("✅", "☑️"),
+    "verify": ("✅", "☑️", "✔️"),
     "contact": ("💬", "📞", "✉️"),
-    "edit": ("✏️", "📝"),
+    "watch": ("▶️", "🎬", "📺", "🍿"),
+    "link": ("🔗", "🌐"),
+    # access levels
+    "free": ("🆓", "🎁", "🎉"),
+    "paid": ("💎", "💰"),
+    "basic": ("🥉", "🔹"),
+    "premium": ("🥈", "⭐"),
+    "vip": ("🥇", "👑"),
+    "vvip": ("💎", "👑", "🔱"),
+    "all": ("🌟", "✨", "💫"),
+    "new": ("🆕", "🔥"),
+    "lock": ("🔒", "🔐"),
+    # small decorations
+    "sparkle": ("✨", "💫", "🌟"),
+    "star": ("⭐", "🌟"),
+    "id": ("🆔", "🪪"),
+    "calendar": ("📅", "🗓"),
+    "info": ("ℹ️", "💡"),
+    "pin": ("📌",),
+    # admin actions
+    "edit": ("✏️", "📝", "✍️"),
     "add": ("➕",),
     "delete": ("🗑", "❌"),
     "seasons": ("📋", "📑"),
-    "up": ("⬆️",),
-    "down": ("⬇️",),
     "export": ("📤",),
     "import": ("📥",),
     "eye": ("👁", "👀"),
-    "ok": ("✅",),
-    "warn": ("⚠️",),
+    "ok": ("✅", "✔️"),
+    "off": ("⬜", "◻️"),
+    "warn": ("⚠️", "❗"),
+    "settings": ("⚙️", "🛠"),
+    "stats": ("📊", "📈"),
+    "members": ("👥", "👤"),
+    "maint": ("🚧", "🛠"),
 }
 
 # While True, everything renders with normal emoji only (used as an automatic fallback).
@@ -80,6 +107,7 @@ class Emoji:
         self.by_char: dict[str, str] = {}  # normalised base emoji -> first id
         self.role_ids: dict[str, str] = {}
         self.role_index: dict[str, int] = {}
+        self.manual: dict[str, int] = {}
         self._pattern: re.Pattern[str] | None = None
 
     async def load(self, bot, set_value: str, manual: dict[str, int] | None = None) -> None:
@@ -103,7 +131,8 @@ class Emoji:
         self.by_char = {}
         for char, cid in zip(self.chars, self.ids):
             self.by_char.setdefault(norm(char), cid)
-        self._build_roles(manual or {})
+        self.manual = dict(manual or {})
+        self._build_roles(self.manual)
         self._build_pattern()
         self.enabled = True
         log.info("Custom emoji ready: set=%s, %s emoji, %s/%s roles matched",
@@ -124,6 +153,19 @@ class Emoji:
                     self.role_ids[role] = cid
                     self.role_index[role] = self.ids.index(cid) + 1
                     break
+
+    def assign(self, role: str, number: int | None) -> bool:
+        """Pick emoji #number of the set for a role (None = back to automatic). Returns False if invalid."""
+        if role not in ROLES or not self.ids:
+            return False
+        if number is None:
+            self.manual.pop(role, None)
+        elif 1 <= number <= len(self.ids):
+            self.manual[role] = number
+        else:
+            return False
+        self._build_roles(self.manual)
+        return True
 
     def _build_pattern(self) -> None:
         keys = [k for k in self.by_char if k and not all(ord(c) < 128 for c in k)]
@@ -168,6 +210,18 @@ class Emoji:
     def preview_lines(self) -> list[str]:
         return [f'{i}. <tg-emoji emoji-id="{cid}">{ch}</tg-emoji> {ch}'
                 for i, (cid, ch) in enumerate(zip(self.ids, self.chars), start=1)]
+
+    def role_lines(self) -> list[str]:
+        lines = []
+        for role in ROLES:
+            number = self.role_index.get(role)
+            fallback = self.plain(role)
+            if number:
+                lines.append(f'<tg-emoji emoji-id="{self.ids[number - 1]}">{fallback}</tg-emoji> {role} → #{number}'
+                             + (" (set by you)" if role in self.manual else ""))
+            else:
+                lines.append(f"{fallback} {role} → no match yet")
+        return lines
 
     def role_summary(self) -> str:
         lines = []
