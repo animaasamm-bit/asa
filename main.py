@@ -16,8 +16,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, ErrorEvent, Message
 
 import admin
+import admin_pay
 import admin_tools
 import extras
+import shop
 import texts as T
 from db import Database
 from emoji import EMO, parse_emoji_map
@@ -38,7 +40,7 @@ class CustomerFlow(StatesGroup):
 
 class LeaveInputMode(BaseMiddleware):
     """Tapping any button cancels a pending text step (e.g. 'type a series name')."""
-    KEEP = ("admin:newav:", "admin:newskip")  # buttons that belong to a running admin step
+    KEEP = ("admin:newav:", "admin:newskip", "buy:")  # buttons that belong to a running admin step
 
     async def __call__(self, handler, event, data):
         if not (getattr(event, "data", "") or "").startswith(self.KEEP):
@@ -49,13 +51,19 @@ class LeaveInputMode(BaseMiddleware):
 
 
 # ---- screens -------------------------------------------------------------
-async def show_catalog(target: Message | CallbackQuery, page: int) -> None:
+async def show_catalog(target: Message | CallbackQuery, page: int, kind: str | None = None) -> None:
     page = max(0, page)
-    items, total = await app.db.list_series(page, PAGE_SIZE)
+    items, total = await app.db.list_series(page, PAGE_SIZE, kind=kind)
     if page and not items:
         page = 0
-        items, total = await app.db.list_series(0, PAGE_SIZE)
-    await show(target, lambda: T.catalog(total), catalog_rows(items, page, total, "catalog", "c"))
+        items, total = await app.db.list_series(0, PAGE_SIZE, kind=kind)
+    if kind is None:
+        extra = [[B("free", T.BTN_FILTER_FREE, "cf:free:0"), B("paid", T.BTN_FILTER_PAID, "cf:paid:0")]]
+        rows = catalog_rows(items, page, total, "catalog", "c", extra if total else None)
+    else:
+        rows = catalog_rows(items, page, total, f"cf:{kind}", "x" if kind == "free" else "y",
+                            [[B("catalog", T.BTN_ALL, "catalog:0")]])
+    await show(target, lambda: T.catalog(total), rows)
 
 
 async def show_results(target: Message | CallbackQuery, page: int, log: bool = False) -> None:
@@ -119,6 +127,17 @@ async def catalog(q: CallbackQuery):
     if not await ensure_access(q):
         return
     await show_catalog(q, int(q.data.split(":")[1]))
+    await q.answer()
+
+
+@router.callback_query(F.data.startswith("cf:"))
+async def catalog_filter(q: CallbackQuery):
+    if not await ensure_access(q):
+        return
+    _, kind, page = q.data.split(":")
+    if kind not in ("free", "paid"):
+        return await q.answer()
+    await show_catalog(q, int(page), kind)
     await q.answer()
 
 
@@ -223,7 +242,9 @@ async def main():
     dp.errors.register(on_error)
     dp.include_router(admin.setup(ADMIN_IDS))        # admin screens first ...
     dp.include_router(admin_tools.setup(ADMIN_IDS))
-    dp.include_router(extras.router)                 # ... then customer extras ...
+    dp.include_router(admin_pay.setup(ADMIN_IDS))
+    dp.include_router(shop.router)                   # ... then buying ...
+    dp.include_router(extras.router)                 # ... customer extras ...
     dp.include_router(router)                        # ... and the core customer handlers (with the catch-all) last
     backup_task = asyncio.create_task(automatic_backup_loop(app.db))
     try:
