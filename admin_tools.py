@@ -163,6 +163,7 @@ async def pk_value(m: Message, state: FSMContext):
     else:
         value = "" if raw == "-" else raw
     await app.db.update_package(code, field, value)
+    await app.db.audit(m.from_user.id, "package_changed", code, f"{field}={value}")
     await state.clear()
     await open_package(m, code, "✅ Package updated.")
 
@@ -479,6 +480,7 @@ async def mem_status(q: CallbackQuery):
     if status not in ("active", "restricted", "blocked"):
         return await q.answer("Unknown status", show_alert=True)
     await app.db.set_member_field(int(tid), "account_status", status)
+    await app.db.audit(q.from_user.id, "member_status", tid, status)
     await open_member(q, int(tid), f"✅ Status is now {status}.")
     await q.answer()
 
@@ -508,6 +510,7 @@ async def mem_note_save(m: Message, state: FSMContext):
 async def mem_grant_package(q: CallbackQuery):
     _, _, tid, code = q.data.split(":")
     await app.db.grant_entitlement(int(tid), "package", code.upper())
+    await app.db.audit(q.from_user.id, "grant_package", tid, code.upper())
     await open_member(q, int(tid), f"✅ Granted package {code.upper()}.")
     await q.answer()
 
@@ -533,6 +536,7 @@ async def mem_grant_series(q: CallbackQuery):
     if not row:
         return await q.answer("Series not found", show_alert=True)
     await app.db.grant_entitlement(int(tid), "series", str(row["id"]))
+    await app.db.audit(q.from_user.id, "grant_series", tid, row["title"])
     await open_member(q, int(tid), f"✅ Granted “{esc(row['title'])}”.")
     await q.answer()
 
@@ -541,6 +545,7 @@ async def mem_grant_series(q: CallbackQuery):
 async def mem_revoke(q: CallbackQuery):
     _, _, tid, ent_id = q.data.split(":")
     await app.db.revoke_entitlement(int(ent_id))
+    await app.db.audit(q.from_user.id, "revoke_access", tid, ent_id)
     await open_member(q, int(tid), "✅ Access removed.")
     await q.answer()
 
