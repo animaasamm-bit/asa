@@ -128,6 +128,53 @@ ALTER TABLE members ADD COLUMN IF NOT EXISTS notify BOOLEAN NOT NULL DEFAULT TRU
 ALTER TABLE members ADD COLUMN IF NOT EXISTS bot_blocked BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE seasons ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
 ALTER TABLE seasons ALTER COLUMN created_at SET DEFAULT NOW();
+ALTER TABLE series ADD COLUMN IF NOT EXISTS channel_id BIGINT;
+CREATE TABLE IF NOT EXISTS payments (
+    id BIGSERIAL PRIMARY KEY,
+    telegram_id BIGINT NOT NULL REFERENCES members(telegram_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('package','series','upgrade')),
+    package_code TEXT NOT NULL,
+    series_id BIGINT REFERENCES series(id) ON DELETE SET NULL,
+    series_title TEXT NOT NULL DEFAULT '',
+    from_package TEXT,
+    method TEXT NOT NULL,
+    expected_mmk BIGINT NOT NULL DEFAULT 0,
+    amount_mmk BIGINT NOT NULL DEFAULT 0,
+    reference TEXT NOT NULL DEFAULT '',
+    receipt_date TEXT NOT NULL DEFAULT '',
+    receipt_file_id TEXT,
+    receipt_kind TEXT NOT NULL DEFAULT 'photo',
+    receipt_hash TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','need_info')),
+    warnings TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    customer_note TEXT NOT NULL DEFAULT '',
+    reviewed_by BIGINT,
+    reviewed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS payments_member_idx ON payments(telegram_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS payments_status_idx ON payments(status, created_at);
+CREATE INDEX IF NOT EXISTS payments_hash_idx ON payments(receipt_hash);
+CREATE TABLE IF NOT EXISTS paid_invites (
+    id BIGSERIAL PRIMARY KEY,
+    invite_link TEXT NOT NULL UNIQUE,
+    telegram_id BIGINT NOT NULL,
+    series_id BIGINT REFERENCES series(id) ON DELETE CASCADE,
+    channel_id BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGSERIAL PRIMARY KEY,
+    actor_id BIGINT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE INDEX IF NOT EXISTS purchases_member_idx ON purchases(telegram_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS entitlements_member_idx ON entitlements(telegram_id, revoked_at);
 """
@@ -243,11 +290,15 @@ class Database:
             entitlements = await c.fetch("SELECT entitlement_type,entitlement_key FROM entitlements WHERE telegram_id=$1 AND revoked_at IS NULL", telegram_id)
         return member, purchases, entitlements
 
-    async def list_series(self, page: int = 0, page_size: int = 6, search: str | None = None, include_hidden: bool = False):
+    async def list_series(self, page: int = 0, page_size: int = 6, search: str | None = None, include_hidden: bool = False, kind: str | None = None):
         if search is not None:  # treat %, _ and \ typed by users as plain characters
             search = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         async with self._pool().acquire() as c:
             where = "WHERE ($1 OR visible=TRUE) AND ($2::TEXT IS NULL OR title ILIKE '%' || $2 || '%' ESCAPE '\\')"
+            if kind == "paid":
+                where += " AND series.availability NOT IN ('free','updating')"
+            elif kind == "free":
+                where += " AND (series.availability = 'free' OR EXISTS (SELECT 1 FROM seasons fs WHERE fs.series_id = series.id AND fs.access = 'free'))"
             rows = await c.fetch(f"SELECT {LIST_COLS} FROM series {where} ORDER BY sort_order, LOWER(title) LIMIT $3 OFFSET $4", include_hidden, search, page_size, page * page_size)
             total = await c.fetchval(f"SELECT COUNT(*) FROM series {where}", include_hidden, search)
             return rows, total
@@ -265,7 +316,7 @@ class Database:
             return await c.fetchrow("INSERT INTO series(title,description,availability,cover_file_id) VALUES($1,$2,$3,$4) RETURNING id", title, description, availability, cover_file_id)
 
     async def update_series(self, sid: int, field: str, value: Any) -> None:
-        allowed = {"title", "description", "availability", "cover_file_id", "visible", "sort_order", "all_packages"}
+        allowed = {"title", "description", "availability", "cover_file_id", "visible", "sort_order", "all_packages", "channel_id"}
         if field not in allowed:
             raise ValueError("Unsupported series field")
         async with self._pool().acquire() as c:
@@ -512,6 +563,124 @@ class Database:
             await c.execute("INSERT INTO broadcasts(created_by,text,photo_file_id,audience,sent,failed) VALUES($1,$2,$3,$4,$5,$6)",
                             created_by, text[:4000], photo, audience, sent, failed)
 
+    # ---- payments (buying) --------------------------------------------------
+    async def create_payment(self, f: dict[str, Any]):
+        cols = ["telegram_id", "kind", "package_code", "series_id", "series_title", "from_package", "method", "expected_mmk",
+                "amount_mmk", "reference", "receipt_date", "receipt_file_id", "receipt_kind", "receipt_hash", "warnings"]
+        marks = ",".join(f"${i + 1}" for i in range(len(cols)))
+        async with self._pool().acquire() as c:
+            return await c.fetchrow(f"INSERT INTO payments({','.join(cols)}) VALUES({marks}) RETURNING *", *[f.get(k) for k in cols])
+
+    async def get_payment(self, payment_id: int):
+        async with self._pool().acquire() as c:
+            return await c.fetchrow("SELECT * FROM payments WHERE id=$1", payment_id)
+
+    async def payments_page(self, status: str, page: int, size: int):
+        async with self._pool().acquire() as c:
+            if status == "all":
+                rows = await c.fetch("SELECT * FROM payments ORDER BY created_at DESC LIMIT $1 OFFSET $2", size, page * size)
+                total = await c.fetchval("SELECT COUNT(*) FROM payments")
+            else:
+                rows = await c.fetch("SELECT * FROM payments WHERE status=$1 ORDER BY created_at LIMIT $2 OFFSET $3", status, size, page * size)
+                total = await c.fetchval("SELECT COUNT(*) FROM payments WHERE status=$1", status)
+        return rows, total
+
+    async def payment_counts(self) -> dict[str, int]:
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("SELECT status, COUNT(*) AS n FROM payments GROUP BY status")
+        return {r["status"]: r["n"] for r in rows}
+
+    async def payments_of(self, telegram_id: int, limit: int = 8):
+        async with self._pool().acquire() as c:
+            return await c.fetch("SELECT * FROM payments WHERE telegram_id=$1 ORDER BY created_at DESC LIMIT $2", telegram_id, limit)
+
+    async def open_payment_count(self, telegram_id: int) -> int:
+        async with self._pool().acquire() as c:
+            return await c.fetchval("SELECT COUNT(*) FROM payments WHERE telegram_id=$1 AND status IN ('pending','need_info')", telegram_id)
+
+    async def set_payment_status(self, payment_id: int, status: str, reviewer: int | None, note: str = "") -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("""UPDATE payments SET status=$2, note=$3, reviewed_by=$4,
+                reviewed_at = CASE WHEN $2::TEXT IN ('approved','rejected') THEN NOW() ELSE reviewed_at END,
+                updated_at=NOW() WHERE id=$1""", payment_id, status, note, reviewer)
+
+    async def add_customer_note(self, payment_id: int, text: str) -> None:
+        """A customer's reply to a request for more information; the payment goes back to the review queue."""
+        async with self._pool().acquire() as c:
+            await c.execute("""UPDATE payments SET status='pending', updated_at=NOW(),
+                customer_note = CASE WHEN customer_note = '' THEN $2 ELSE customer_note || E'\n' || $2 END WHERE id=$1""",
+                            payment_id, text[:1000])
+
+    async def duplicate_payments(self, reference: str, receipt_hash: str, exclude_id: int = 0) -> list[int]:
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("""SELECT id FROM payments WHERE id <> $3 AND
+                (($1 <> '' AND LOWER(reference) = LOWER($1)) OR ($2 <> '' AND receipt_hash = $2)) ORDER BY id LIMIT 5""",
+                                 reference or "", receipt_hash or "", exclude_id)
+        return [r["id"] for r in rows]
+
+    async def search_payments(self, query: str, page: int, size: int):
+        q = query.strip().lstrip("@")
+        args: list[Any]
+        if q.isdigit():
+            where, args = "p.telegram_id = $1", [int(q)]
+        elif q.upper().startswith("PAY-") and q[4:].isdigit():
+            where, args = "p.id = $1", [int(q[4:])]
+        else:
+            like = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where, args = "m.username ILIKE '%' || $1 || '%' ESCAPE '\\'", [like]
+        async with self._pool().acquire() as c:
+            rows = await c.fetch(f"""SELECT p.* FROM payments p LEFT JOIN members m ON m.telegram_id = p.telegram_id
+                WHERE {where} ORDER BY p.created_at DESC LIMIT $2 OFFSET $3""", args[0], size, page * size)
+            total = await c.fetchval(f"SELECT COUNT(*) FROM payments p LEFT JOIN members m ON m.telegram_id = p.telegram_id WHERE {where}", args[0])
+        return rows, total
+
+    async def report_rows(self, start: datetime, end: datetime):
+        """Payments that count in a period: approved ones by approval time, all others by submission time."""
+        async with self._pool().acquire() as c:
+            return await c.fetch("""SELECT p.*, m.username FROM payments p LEFT JOIN members m ON m.telegram_id = p.telegram_id
+                WHERE (p.status = 'approved' AND p.reviewed_at >= $1 AND p.reviewed_at < $2)
+                   OR (p.status <> 'approved' AND p.created_at >= $1 AND p.created_at < $2)
+                ORDER BY COALESCE(p.reviewed_at, p.created_at)""", start, end)
+
+    # ---- private channels (buyer-bound join-request links) ------------------
+    async def paid_channel_ids(self) -> set[int]:
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("SELECT DISTINCT channel_id FROM series WHERE channel_id IS NOT NULL")
+        return {r["channel_id"] for r in rows}
+
+    async def get_active_invite(self, telegram_id: int, series_id: int):
+        async with self._pool().acquire() as c:
+            return await c.fetchrow("""SELECT * FROM paid_invites WHERE telegram_id=$1 AND series_id=$2 AND NOT used AND expires_at > NOW()
+                ORDER BY id DESC LIMIT 1""", telegram_id, series_id)
+
+    async def save_invite(self, link: str, telegram_id: int, series_id: int, channel_id: int, expires_at: datetime) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("INSERT INTO paid_invites(invite_link,telegram_id,series_id,channel_id,expires_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                            link, telegram_id, series_id, channel_id, expires_at)
+
+    async def get_invite(self, link: str):
+        async with self._pool().acquire() as c:
+            return await c.fetchrow("SELECT * FROM paid_invites WHERE invite_link=$1", link)
+
+    async def mark_invite_used(self, invite_id: int) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("UPDATE paid_invites SET used=TRUE WHERE id=$1", invite_id)
+
+    # ---- audit log and announcement history ---------------------------------
+    async def audit(self, actor_id: int, action: str, target: str = "", detail: str = "") -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("INSERT INTO audit_log(actor_id,action,target,detail) VALUES($1,$2,$3,$4)", actor_id, action[:60], target[:80], detail[:500])
+
+    async def audit_page(self, page: int, size: int):
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("SELECT * FROM audit_log ORDER BY id DESC LIMIT $1 OFFSET $2", size, page * size)
+            total = await c.fetchval("SELECT COUNT(*) FROM audit_log")
+        return rows, total
+
+    async def recent_broadcasts(self, limit: int = 10):
+        async with self._pool().acquire() as c:
+            return await c.fetch("SELECT id, text, audience, sent, failed, created_at FROM broadcasts ORDER BY id DESC LIMIT $1", limit)
+
     # ---- all-package series, free/paid seasons, settings -----------------
     async def all_package_series(self):
         """Visible series that are included in every package (BASIC, PREMIUM, VIP, VVIP)."""
@@ -545,7 +714,7 @@ class Database:
     async def export_data(self) -> dict[str, Any]:
         async with self._pool().acquire() as c:
             data = {}
-            for table in ("members", "series", "seasons", "purchases", "entitlements", "packages", "package_series", "favorites"):
+            for table in ("members", "series", "seasons", "purchases", "entitlements", "packages", "package_series", "favorites", "payments"):
                 rows = await c.fetch(f"SELECT * FROM {table}")
                 data[table] = [dict(r) for r in rows]
             return json.loads(json.dumps(data, default=lambda x: x.isoformat() if isinstance(x, datetime) else x))
@@ -584,13 +753,19 @@ class Database:
                 for row in data.get("favorites", []):
                     await c.execute("INSERT INTO favorites(telegram_id,series_id,created_at) VALUES($1,$2,COALESCE($3,NOW())) ON CONFLICT DO NOTHING",
                                     row["telegram_id"], row["series_id"], _dt(row.get("created_at")))
+                for row in data.get("payments", []):
+                    await c.execute("""INSERT INTO payments(id,telegram_id,kind,package_code,series_id,series_title,from_package,method,expected_mmk,amount_mmk,reference,receipt_date,receipt_file_id,receipt_kind,receipt_hash,status,warnings,note,customer_note,reviewed_by,reviewed_at,created_at)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,COALESCE($22,NOW())) ON CONFLICT(id) DO NOTHING""",
+                    row["id"],row["telegram_id"],row["kind"],row["package_code"],row.get("series_id"),row.get("series_title",""),row.get("from_package"),row.get("method","kbz"),
+                    int(row.get("expected_mmk",0)),int(row.get("amount_mmk",0)),row.get("reference",""),row.get("receipt_date",""),row.get("receipt_file_id"),row.get("receipt_kind","photo"),
+                    row.get("receipt_hash",""),row.get("status","pending"),row.get("warnings",""),row.get("note",""),row.get("customer_note",""),row.get("reviewed_by"),_dt(row.get("reviewed_at")),_dt(row.get("created_at")))
                 for row in data["purchases"]:
                     await c.execute("""INSERT INTO purchases(id,telegram_id,package_code,amount_mmk,payment_method,payment_reference,status,created_at,reviewed_at,reviewed_by,note)
                     VALUES($1,$2,$3,$4,$5,$6,$7,COALESCE($8,NOW()),$9,$10,$11) ON CONFLICT(id) DO NOTHING""", row["id"],row["telegram_id"],row["package_code"],row["amount_mmk"],row.get("payment_method","manual"),row.get("payment_reference"),row.get("status","pending"),_dt(row.get("created_at")),_dt(row.get("reviewed_at")),row.get("reviewed_by"),row.get("note",""))
                 for row in data["entitlements"]:
                     await c.execute("""INSERT INTO entitlements(id,telegram_id,entitlement_type,entitlement_key,source_purchase_id,granted_at,revoked_at)
                     VALUES($1,$2,$3,$4,$5,COALESCE($6,NOW()),$7) ON CONFLICT(id) DO NOTHING""", row["id"],row["telegram_id"],row["entitlement_type"],row["entitlement_key"],row.get("source_purchase_id"),_dt(row.get("granted_at")),_dt(row.get("revoked_at")))
-                for table in ("series", "seasons", "purchases", "entitlements"):
+                for table in ("series", "seasons", "purchases", "entitlements", "payments"):
                     max_id = await c.fetchval(f"SELECT MAX(id) FROM {table}")
                     if max_id is None:
                         await c.execute("SELECT setval(pg_get_serial_sequence($1, 'id'), 1, false)", table)
