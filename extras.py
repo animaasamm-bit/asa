@@ -7,8 +7,8 @@ from aiogram.types import CallbackQuery
 
 import texts as T
 from ui import (ADMIN_IDS, B, CONTACT_URL, PAGE_SIZE, REASON_EN, app, catalog_rows, ensure_access, esc,
-                free_seasons_of, home_only, is_admin, is_restricted, member_owns, open_series, render, show,
-                watch_rows)
+                free_seasons_of, home_only, is_admin, is_restricted, member_owns, open_series, payment_what, render,
+                show, watch_rows)
 
 router = Router(name="extras")
 
@@ -48,7 +48,9 @@ async def package_page(q: CallbackQuery):
     if page and not items:
         page = 0
         items, total = await app.db.package_series_page(code, 0, PAGE_SIZE)
-    extra = ([[B("contact", T.BTN_CONTACT, url=CONTACT_URL, style="primary")]] if CONTACT_URL else [])
+    extra = [[B("buy", T.BTN_BUY_PACKAGE, f"buy:p:{code}", style="primary")]]
+    if CONTACT_URL:
+        extra.append([B("contact", T.BTN_CONTACT, url=CONTACT_URL)])
     extra.append([B("back", T.BTN_BACK, "packages")])
     await show(q, lambda: T.package_detail(package, total), catalog_rows(items, page, total, f"pkg:{code}", f"p{code}", extra))
     await q.answer()
@@ -171,15 +173,18 @@ async def report_send(q: CallbackQuery):
 # ---- account --------------------------------------------------------------
 async def show_account(q: CallbackQuery, notice: str | None = None) -> None:
     uid = q.from_user.id
-    member, purchases, entitlements = await app.db.account_overview(uid)
-    bought = [f"• {p['package_code']} — {p['amount_mmk']:,} MMK ({T.purchase_status(p['status'])})" for p in purchases]
+    member, _legacy, entitlements = await app.db.account_overview(uid)
+    payments = await app.db.payments_of(uid, 6)
+    bought = [T.payment_line(f"PAY-{p['id']:06d}", payment_what(p), p["amount_mmk"], p["status"]) for p in payments]
     owned = [f"• {esc(e['entitlement_type'])}: {esc(e['entitlement_key'])}" for e in entitlements]
     joined = f"{member['joined_at']:%Y-%m-%d}"
     try:
         notify_on = bool(member["notify"])
     except (KeyError, IndexError):
         notify_on = True
-    rows = [[B("info", T.BTN_NOTIFY_ON if notify_on else T.BTN_NOTIFY_OFF, "notif", style="success" if notify_on else None)]]
+    rows = [[B("info", f"{T.BTN_REPLY} · PAY-{p['id']:06d}", f"buy:reply:{p['id']}", style="primary")]
+            for p in payments if p["status"] == "need_info"]
+    rows.append([B("info", T.BTN_NOTIFY_ON if notify_on else T.BTN_NOTIFY_OFF, "notif", style="success" if notify_on else None)])
     rows += home_only()
     await show(q, lambda: T.account(uid, joined, bought, owned, notify_on), rows)
     await q.answer(notice) if notice else await q.answer()
