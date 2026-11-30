@@ -120,6 +120,10 @@ def back_cb(origin: str, page: int) -> str:
         return f"fav:{page}"
     if origin == "r":
         return "recent"
+    if origin == "x":
+        return f"cf:free:{page}"
+    if origin == "y":
+        return f"cf:paid:{page}"
     if origin.startswith("p") and len(origin) > 1:
         return f"pkg:{origin[1:]}:{page}"
     return f"catalog:{page}"
@@ -175,6 +179,8 @@ def owns_series(row, entitlements, explicit_codes: set[str]) -> bool:
             code = key.lower()
             if _col(row, "all_packages", False) or code in explicit_codes:
                 return True
+            if code == "vvip" and row["availability"] != "free":   # VVIP: every paid series, including future ones
+                return True
             if code != "basic" and code in TIER_RANK and row["availability"] in TIER_RANK \
                     and TIER_RANK[code] >= TIER_RANK[row["availability"]]:
                 return True
@@ -182,8 +188,12 @@ def owns_series(row, entitlements, explicit_codes: set[str]) -> bool:
 
 
 def series_rows(sid: int, origin: str, page: int, admin: bool, watch_seasons: list, owned: bool,
-                is_fav: bool) -> list[list[B]]:
+                is_fav: bool, can_buy: bool = False, has_channel: bool = False) -> list[list[B]]:
     rows: list[list[B]] = []
+    if can_buy:
+        rows.append([B("buy", T.BTN_BUY, f"buy:o:{sid}:{origin}:{page}", style="primary")])
+    if owned and has_channel:
+        rows.append([B("lock", T.BTN_JOIN_PRIVATE, f"join:{sid}:{origin}:{page}", style="success")])
     if watch_seasons:
         label = T.BTN_WATCH if owned else T.BTN_WATCH_FREE
         linked = [s for s in watch_seasons if _col(s, "watch_url")]
@@ -383,6 +393,23 @@ async def ensure_access(event: Message | CallbackQuery) -> bool:
     return False
 
 
+UPGRADE_FEE_DEFAULT = 5000
+
+
+async def upgrade_fee() -> int:
+    raw = await app.db.get_setting("upgrade_fee")
+    return int(raw) if raw and raw.isdigit() else UPGRADE_FEE_DEFAULT
+
+
+def payment_what(p) -> str:
+    """Short plain-text description of what a payment is for."""
+    if p["kind"] == "series":
+        return p["series_title"] or "series"
+    if p["kind"] == "upgrade":
+        return f"{(p['from_package'] or '').upper()} → {p['package_code'].upper()}"
+    return p["package_code"].upper()
+
+
 REASON_EN = {"link": "Link not working", "wrong": "Wrong season / episode", "other": "Other problem"}
 
 
@@ -410,7 +437,8 @@ async def open_series(q: CallbackQuery, sid: int, origin: str, page: int, log: b
     can_watch = admin or not is_restricted(uid)
     watch = [] if not can_watch else (list(seasons) if owned else free_seasons_of(row, seasons))
     photo = row["cover_file_id"] or None
-    rows = series_rows(sid, origin, page, admin, watch, owned, is_fav)
+    can_buy = (not owned) and row["availability"] not in ("free", "updating")
+    rows = series_rows(sid, origin, page, admin, watch, owned, is_fav, can_buy, bool(_col(row, "channel_id", None)))
     shown_owned = owned and not admin
     await show(q, lambda: series_text(row, seasons, photo is not None, shown_owned, pkg_names), rows, photo=photo)
     if log:
