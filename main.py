@@ -16,12 +16,14 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, ErrorEvent, Message
 
 import admin
+import admin_tools
+import extras
 import texts as T
 from db import Database
 from emoji import EMO, parse_emoji_map
-from ui import (B, BACKUP_DIR, BACKUP_RETENTION, CONTACT_URL, DATABASE_URL, EMOJI_MAP, EMOJI_SET,
-                ADMIN_IDS, PAGE_SIZE, TOKEN, USE_CUSTOM_EMOJI, app, catalog_rows, ensure_access, esc,
-                free_rows, free_seasons_of, home_only, is_admin, member_ok, series_rows, series_text, show, show_home)
+from ui import (B, BACKUP_DIR, BACKUP_RETENTION, DATABASE_URL, EMOJI_MAP, EMOJI_SET, ADMIN_IDS, MAINT, PAGE_SIZE,
+                TOKEN, USE_CUSTOM_EMOJI, app, catalog_rows, ensure_access, esc, home_only, is_admin, member_ok,
+                open_series, show, show_home)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("asa_catalog")
@@ -56,12 +58,14 @@ async def show_catalog(target: Message | CallbackQuery, page: int) -> None:
     await show(target, lambda: T.catalog(total), catalog_rows(items, page, total, "catalog", "c"))
 
 
-async def show_results(target: Message | CallbackQuery, page: int) -> None:
+async def show_results(target: Message | CallbackQuery, page: int, log: bool = False) -> None:
     query = SEARCH.get(target.from_user.id)
     if not query:
         return await show_catalog(target, 0)
     page = max(0, page)
     items, total = await app.db.list_series(page, PAGE_SIZE, query)
+    if log:
+        await app.db.log_search(target.from_user.id, query, total)
     if page and not items:
         page = 0
         items, total = await app.db.list_series(0, PAGE_SIZE, query)
@@ -141,7 +145,7 @@ async def search_text(m: Message, state: FSMContext):
     if not await ensure_access(m):
         return
     SEARCH[m.from_user.id] = m.text.strip()[:60]
-    await show_results(m, 0)
+    await show_results(m, 0, log=True)
 
 
 @router.callback_query(F.data.startswith("series:"))
@@ -149,56 +153,7 @@ async def show_series(q: CallbackQuery):
     if not await ensure_access(q):
         return
     _, sid, origin, page = q.data.split(":")
-    row = await app.db.get_series(int(sid))
-    if not row or (not row["visible"] and not is_admin(q.from_user.id)):
-        return await q.answer(T.NOT_AVAILABLE, show_alert=True)
-    seasons = await app.db.seasons(int(sid))
-    photo = row["cover_file_id"] or None
-    rows = series_rows(int(sid), origin, int(page), is_admin(q.from_user.id), free_seasons_of(row, seasons))
-    await show(q, lambda: series_text(row, seasons, photo is not None), rows, photo=photo)
-    await q.answer()
-
-
-@router.callback_query(F.data.startswith("free:"))
-async def show_free(q: CallbackQuery):
-    """The 'Watch Free Season' button: one link per free season."""
-    if not await ensure_access(q):
-        return
-    _, sid, origin, page = q.data.split(":")
-    row = await app.db.get_series(int(sid))
-    if not row or (not row["visible"] and not is_admin(q.from_user.id)):
-        return await q.answer(T.NOT_AVAILABLE, show_alert=True)
-    free = free_seasons_of(row, await app.db.seasons(int(sid)))
-    linked = [s for s in free if s["watch_url"]]
-    if not linked:
-        return await q.answer(T.NO_FREE_LINK, show_alert=True)
-    missing = [esc(s["season_name"]) for s in free if not s["watch_url"]]
-    await show(q, lambda: T.free_seasons_screen(esc(row["title"]), missing), free_rows(int(sid), origin, int(page), linked))
-    await q.answer()
-
-
-# ---- packages / account --------------------------------------------------
-@router.callback_query(F.data == "packages")
-async def packages(q: CallbackQuery):
-    if not await ensure_access(q):
-        return
-    rows = ([[B("contact", T.BTN_CONTACT, url=CONTACT_URL, style="primary")]] if CONTACT_URL else []) + home_only()
-    included = await app.db.all_package_series()
-    titles = [r["title"] for r in included[:12]]
-    await show(q, lambda: T.packages(titles, max(0, len(included) - 12)), rows)
-    await q.answer()
-
-
-@router.callback_query(F.data == "account")
-async def account(q: CallbackQuery):
-    if not await ensure_access(q):
-        return
-    member, purchases, entitlements = await app.db.account_overview(q.from_user.id)
-    bought = [f"• {p['package_code']} — {p['amount_mmk']:,} MMK ({T.purchase_status(p['status'])})" for p in purchases]
-    owned = [f"• {esc(e['entitlement_key'])}" for e in entitlements]
-    joined = f"{member['joined_at']:%Y-%m-%d}"
-    await show(q, lambda: T.account(q.from_user.id, joined, bought, owned), home_only())
-    await q.answer()
+    await open_series(q, int(sid), origin, int(page))
 
 
 # ---- anything else -------------------------------------------------------
@@ -243,6 +198,7 @@ async def automatic_backup_loop(db: Database):
                                   reverse=True)[BACKUP_RETENTION:]:
                     old.unlink(missing_ok=True)
                 log.info("Automatic database backup saved: %s", target)
+            await db.prune_logs()   # views and searches older than 90 days
         except Exception:
             log.exception("Automatic database backup failed")
         await asyncio.sleep(24 * 60 * 60)
@@ -261,11 +217,14 @@ async def main():
         except Exception:
             log.exception("Could not read saved emoji choices")
         await EMO.load(app.bot, EMOJI_SET, manual)
+    MAINT["on"] = (await app.db.get_setting("maintenance")) == "1"
     dp = Dispatcher()
     dp.callback_query.outer_middleware(LeaveInputMode())
     dp.errors.register(on_error)
-    dp.include_router(admin.setup(ADMIN_IDS))  # admin first, then customers
-    dp.include_router(router)
+    dp.include_router(admin.setup(ADMIN_IDS))        # admin screens first ...
+    dp.include_router(admin_tools.setup(ADMIN_IDS))
+    dp.include_router(extras.router)                 # ... then customer extras ...
+    dp.include_router(router)                        # ... and the core customer handlers (with the catch-all) last
     backup_task = asyncio.create_task(automatic_backup_loop(app.db))
     try:
         log.info("Catalog bot starting; admins=%s; premium emoji=%s", len(ADMIN_IDS), EMO.enabled)
