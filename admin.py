@@ -51,15 +51,25 @@ def t_admin() -> str:
     return f"{E('admin')} <b>Admin panel</b>"
 
 
-def admin_rows() -> list[list[B]]:
+def admin_rows(pending: int = 0, reports: int = 0) -> list[list[B]]:
+    def n(label: str, count: int) -> str:
+        return f"{label} ({count})" if count else label
+
     return [[B("catalog", "Manage series", "admin:series:0")],
             [B("add", "Add series", "admin:add"), B("all", "In all packages", "admin:allpk:0")],
+            [B("pay", n("Payments", pending), "admin:pay", style="primary" if pending else None), B("stats", "Sales reports", "admin:rpt")],
             [B("packages", "Packages", "admin:pk"), B("members", "Members", "admin:mem")],
             [B("join", "Announcement", "admin:bc"), B("stats", "Stats", "admin:stats")],
-            [B("warn", "Problem reports", "admin:reports:0"),
+            [B("warn", n("Problem reports", reports), "admin:reports:0"),
              B("maint", f"Maintenance: {'ON' if MAINT['on'] else 'OFF'}", "admin:maint", style="danger" if MAINT["on"] else None)],
+            [B("settings", "Settings", "admin:set")],
             [B("export", "Export database", "admin:export"), B("import", "Import database", "admin:import")],
             [B("home", "Home", "home")]]
+
+
+async def home_rows_with_counts() -> list[list[B]]:
+    counts = await app.db.payment_counts()
+    return admin_rows(counts.get("pending", 0) + counts.get("need_info", 0), (await app.db.reports_page(0, 1))[1])
 
 
 async def prompt(target, text: str, back: str, extra: list[list[B]] | None = None) -> None:
@@ -93,6 +103,7 @@ async def open_edit(target, sid: int, notice: str = "") -> None:
                 f"Availability: {AV_EN[row['availability']]}\n"
                 f"Included in all packages: {'Yes' if all_pk else 'No'}\n"
                 f"Free seasons: {free}\n"
+                f"Private channel: {row['channel_id'] if row['channel_id'] else 'not set'}\n"
                 f"Visible to users: {'Yes' if row['visible'] else 'No'}\n"
                 f"Cover image: {'Yes' if row['cover_file_id'] else 'No'}\n"
                 f"Sort order: {row['sort_order']}")
@@ -106,6 +117,7 @@ async def open_edit(target, sid: int, notice: str = "") -> None:
         [B("add", "Add season", f"admin:season:add:{sid}"), B("seasons", "Seasons", f"admin:season:list:{sid}")],
         [B("eye", "Hide from users" if row["visible"] else "Show to users", f"admin:toggle:{sid}"),
          B("up", "Sort order", f"admin:field:{sid}:sort_order")],
+        [B("lock", "Private channel", f"admin:chan:{sid}"), B("sparkle", "Thank-you letter", f"admin:thx:{sid}")],
         [B("delete", "Delete series", f"admin:delete:{sid}", style="danger")],
         [B("back", "Back", "admin:series:0")],
     ]
@@ -213,7 +225,7 @@ async def leave_flow(m: Message, state: FSMContext):
 @router.message(Command("admin"))
 async def admin_cmd(m: Message, state: FSMContext):
     await state.clear()
-    await show(m, t_admin, admin_rows())
+    await show(m, t_admin, await home_rows_with_counts())
 
 
 def _chunks(lines: list[str], size: int):
@@ -284,7 +296,7 @@ async def set_emoji(m: Message, command: CommandObject):
 
 @router.callback_query(F.data == "admin")
 async def admin_home(q: CallbackQuery):
-    await show(q, t_admin, admin_rows())
+    await show(q, t_admin, await home_rows_with_counts())
     await q.answer()
 
 
