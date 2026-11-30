@@ -1,6 +1,7 @@
 """PostgreSQL persistence for the Animation by asa catalog bot."""
 from __future__ import annotations
 import json
+import os
 from datetime import datetime
 from typing import Any
 import asyncpg
@@ -69,9 +70,81 @@ CREATE TABLE IF NOT EXISTS bot_settings (
 ALTER TABLE series ADD COLUMN IF NOT EXISTS all_packages BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE seasons ADD COLUMN IF NOT EXISTS access TEXT NOT NULL DEFAULT 'paid' CHECK (access IN ('free','paid'));
 ALTER TABLE seasons ADD COLUMN IF NOT EXISTS watch_url TEXT;
+CREATE TABLE IF NOT EXISTS packages (
+    code TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    price_mmk BIGINT NOT NULL DEFAULT 0 CHECK (price_mmk >= 0),
+    description TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 100,
+    visible BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE TABLE IF NOT EXISTS package_series (
+    package_code TEXT NOT NULL REFERENCES packages(code) ON DELETE CASCADE,
+    series_id BIGINT NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+    PRIMARY KEY (package_code, series_id)
+);
+CREATE TABLE IF NOT EXISTS favorites (
+    telegram_id BIGINT NOT NULL REFERENCES members(telegram_id) ON DELETE CASCADE,
+    series_id BIGINT NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (telegram_id, series_id)
+);
+CREATE TABLE IF NOT EXISTS series_views (
+    id BIGSERIAL PRIMARY KEY,
+    telegram_id BIGINT NOT NULL,
+    series_id BIGINT NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+    viewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS series_views_member_idx ON series_views(telegram_id, viewed_at DESC);
+CREATE INDEX IF NOT EXISTS series_views_time_idx ON series_views(viewed_at);
+CREATE TABLE IF NOT EXISTS search_log (
+    id BIGSERIAL PRIMARY KEY,
+    telegram_id BIGINT NOT NULL,
+    query TEXT NOT NULL,
+    results INTEGER NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS reports (
+    id BIGSERIAL PRIMARY KEY,
+    telegram_id BIGINT NOT NULL,
+    series_id BIGINT REFERENCES series(id) ON DELETE SET NULL,
+    series_title TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS broadcasts (
+    id BIGSERIAL PRIMARY KEY,
+    created_by BIGINT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    photo_file_id TEXT,
+    audience TEXT NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE members ADD COLUMN IF NOT EXISTS notify BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE members ADD COLUMN IF NOT EXISTS bot_blocked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE seasons ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+ALTER TABLE seasons ALTER COLUMN created_at SET DEFAULT NOW();
 CREATE INDEX IF NOT EXISTS purchases_member_idx ON purchases(telegram_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS entitlements_member_idx ON entitlements(telegram_id, revoked_at);
 """
+
+NEW_DAYS = max(1, int(os.getenv("NEW_DAYS", "14")))  # how long a series/season counts as "new"
+NEW_SQL = (f"(series.created_at > NOW() - INTERVAL '{NEW_DAYS} days' OR EXISTS "
+           f"(SELECT 1 FROM seasons n WHERE n.series_id = series.id AND n.created_at > NOW() - INTERVAL '{NEW_DAYS} days'))")
+# Columns every series list needs: the row itself, how many seasons are free, and whether it is new.
+LIST_COLS = (f"series.*, (SELECT COUNT(*) FROM seasons s WHERE s.series_id = series.id AND s.access = 'free') AS free_count, "
+             f"{NEW_SQL} AS is_new")
+
+DEFAULT_PACKAGES = [  # code, name, price (MMK), description (shown to customers; editable in the admin panel)
+    ("basic", "BASIC", 6000, "ရွေးချယ်ထားသော Series ၁ ခု", 10),
+    ("premium", "PREMIUM", 15000, "Premium Series များ", 20),
+    ("vip", "VIP", 25000, "Premium + Family Guy Season 23 + BoJack Horseman Season အားလုံး", 30),
+    ("vvip", "VVIP", 35000, "လက်ရှိနှင့် နောင်ထပ်တိုးမည့် Paid Series အားလုံး", 40),
+]
 
 SEED_SERIES = [
     ("The Boondocks", "", "updating"),
@@ -126,10 +199,15 @@ class Database:
                 if await conn.fetchval("SELECT COUNT(*) FROM series") == 0:
                     for title, description, availability in SEED_SERIES:
                         await conn.execute(
-                            "INSERT INTO series(title, description, availability) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+                            "INSERT INTO series(title, description, availability, created_at, updated_at) "
+                            "VALUES($1,$2,$3,NOW() - INTERVAL '60 days',NOW() - INTERVAL '60 days') ON CONFLICT DO NOTHING",
                             title, description, availability,
                         )
                 await conn.execute("INSERT INTO bot_settings(key,value) VALUES('catalog_seeded','1') ON CONFLICT(key) DO NOTHING")
+            if await conn.fetchval("SELECT COUNT(*) FROM packages") == 0:
+                for code, name, price, description, order in DEFAULT_PACKAGES:
+                    await conn.execute("INSERT INTO packages(code,name,price_mmk,description,sort_order) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                                       code, name, price, description, order)
 
     async def close(self) -> None:
         if self.pool:
@@ -147,7 +225,7 @@ class Database:
                 VALUES($1,$2,$3,$4,$5) ON CONFLICT(telegram_id) DO UPDATE SET
                 username=EXCLUDED.username, first_name=EXCLUDED.first_name,
                 last_name=EXCLUDED.last_name, language_code=EXCLUDED.language_code,
-                last_seen_at=NOW() RETURNING account_status""", user.id, user.username, user.first_name or "", user.last_name or "", user.language_code)
+                last_seen_at=NOW(), bot_blocked=FALSE RETURNING account_status""", user.id, user.username, user.first_name or "", user.last_name or "", user.language_code)
 
     async def set_verified(self, telegram_id: int, verified: bool) -> None:
         async with self._pool().acquire() as c:
@@ -170,7 +248,7 @@ class Database:
             search = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         async with self._pool().acquire() as c:
             where = "WHERE ($1 OR visible=TRUE) AND ($2::TEXT IS NULL OR title ILIKE '%' || $2 || '%' ESCAPE '\\')"
-            rows = await c.fetch(f"SELECT series.*, (SELECT COUNT(*) FROM seasons s WHERE s.series_id = series.id AND s.access = 'free') AS free_count FROM series {where} ORDER BY sort_order, LOWER(title) LIMIT $3 OFFSET $4", include_hidden, search, page_size, page * page_size)
+            rows = await c.fetch(f"SELECT {LIST_COLS} FROM series {where} ORDER BY sort_order, LOWER(title) LIMIT $3 OFFSET $4", include_hidden, search, page_size, page * page_size)
             total = await c.fetchval(f"SELECT COUNT(*) FROM series {where}", include_hidden, search)
             return rows, total
 
@@ -197,9 +275,19 @@ class Database:
         async with self._pool().acquire() as c:
             await c.execute("DELETE FROM series WHERE id=$1", sid)
 
-    async def add_season(self, sid: int, name: str, description: str = ""):
+    async def add_season(self, sid: int, name: str, description: str = "") -> int:
         async with self._pool().acquire() as c:
-            await c.execute("INSERT INTO seasons(series_id,season_name,description,sort_order) VALUES($1,$2,$3,(SELECT COALESCE(MAX(sort_order),0)+10 FROM seasons WHERE series_id=$1)) ON CONFLICT(series_id,season_name) DO UPDATE SET description=EXCLUDED.description", sid, name, description)
+            return await c.fetchval("INSERT INTO seasons(series_id,season_name,description,sort_order) VALUES($1,$2,$3,(SELECT COALESCE(MAX(sort_order),0)+10 FROM seasons WHERE series_id=$1)) ON CONFLICT(series_id,season_name) DO UPDATE SET description=EXCLUDED.description RETURNING id", sid, name, description)
+
+    async def add_seasons_bulk(self, sid: int, names: list[str]) -> int:
+        """Create several seasons at once; names that already exist are left untouched. Returns how many were created."""
+        created = 0
+        async with self._pool().acquire() as c:
+            for name in names:
+                new_id = await c.fetchval("INSERT INTO seasons(series_id,season_name,sort_order) VALUES($1,$2,(SELECT COALESCE(MAX(sort_order),0)+10 FROM seasons WHERE series_id=$1)) ON CONFLICT(series_id,season_name) DO NOTHING RETURNING id", sid, name)
+                if new_id:
+                    created += 1
+        return created
 
     async def update_season(self, season_id: int, name: str, description: str):
         async with self._pool().acquire() as c:
@@ -224,6 +312,205 @@ class Database:
     async def remove_season(self, season_id: int):
         async with self._pool().acquire() as c:
             await c.execute("DELETE FROM seasons WHERE id=$1", season_id)
+
+    # ---- packages ----------------------------------------------------------
+    async def packages(self, include_hidden: bool = False):
+        async with self._pool().acquire() as c:
+            return await c.fetch("SELECT * FROM packages WHERE ($1 OR visible) ORDER BY sort_order, code", include_hidden)
+
+    async def get_package(self, code: str):
+        async with self._pool().acquire() as c:
+            return await c.fetchrow("SELECT * FROM packages WHERE code=$1", code)
+
+    async def update_package(self, code: str, field: str, value: Any) -> None:
+        if field not in {"name", "price_mmk", "description", "visible"}:
+            raise ValueError("Unsupported package field")
+        async with self._pool().acquire() as c:
+            await c.execute(f"UPDATE packages SET {field}=$2 WHERE code=$1", code, value)
+
+    async def package_counts(self) -> dict[str, int]:
+        """Visible series per package (explicitly chosen ones plus 'included in all packages')."""
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("""SELECT p.code, COUNT(s.id) AS n FROM packages p
+                LEFT JOIN series s ON s.visible AND (s.all_packages OR EXISTS
+                    (SELECT 1 FROM package_series ps WHERE ps.package_code = p.code AND ps.series_id = s.id))
+                GROUP BY p.code""")
+        return {r["code"]: r["n"] for r in rows}
+
+    async def package_series_page(self, code: str, page: int, page_size: int):
+        where = "series.visible AND (series.all_packages OR series.id IN (SELECT series_id FROM package_series WHERE package_code=$1))"
+        async with self._pool().acquire() as c:
+            rows = await c.fetch(f"SELECT {LIST_COLS} FROM series WHERE {where} ORDER BY series.sort_order, LOWER(series.title) LIMIT $2 OFFSET $3",
+                                 code, page_size, page * page_size)
+            total = await c.fetchval(f"SELECT COUNT(*) FROM series WHERE {where}", code)
+        return rows, total
+
+    async def package_series_ids(self, code: str) -> set[int]:
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("SELECT series_id FROM package_series WHERE package_code=$1", code)
+        return {r["series_id"] for r in rows}
+
+    async def toggle_package_series(self, code: str, series_id: int) -> bool:
+        """Add the series to the package, or remove it if it is already there. Returns True if it is now included."""
+        async with self._pool().acquire() as c:
+            removed = await c.fetchval("DELETE FROM package_series WHERE package_code=$1 AND series_id=$2 RETURNING 1", code, series_id)
+            if removed:
+                return False
+            await c.execute("INSERT INTO package_series(package_code,series_id) VALUES($1,$2) ON CONFLICT DO NOTHING", code, series_id)
+            return True
+
+    async def series_package_codes(self, series_id: int) -> list[str]:
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("""SELECT ps.package_code FROM package_series ps JOIN packages p ON p.code = ps.package_code
+                WHERE ps.series_id=$1 ORDER BY p.sort_order, p.code""", series_id)
+        return [r["package_code"] for r in rows]
+
+    # ---- new shelf, favorites, recently viewed -----------------------------
+    async def new_series_page(self, page: int, page_size: int):
+        where = f"series.visible AND {NEW_SQL}"
+        async with self._pool().acquire() as c:
+            rows = await c.fetch(f"""SELECT {LIST_COLS} FROM series WHERE {where}
+                ORDER BY GREATEST(series.created_at, COALESCE((SELECT MAX(n2.created_at) FROM seasons n2 WHERE n2.series_id = series.id), series.created_at)) DESC,
+                LOWER(series.title) LIMIT $1 OFFSET $2""", page_size, page * page_size)
+            total = await c.fetchval(f"SELECT COUNT(*) FROM series WHERE {where}")
+        return rows, total
+
+    async def is_favorite(self, telegram_id: int, series_id: int) -> bool:
+        async with self._pool().acquire() as c:
+            return bool(await c.fetchval("SELECT EXISTS(SELECT 1 FROM favorites WHERE telegram_id=$1 AND series_id=$2)", telegram_id, series_id))
+
+    async def toggle_favorite(self, telegram_id: int, series_id: int) -> bool:
+        """Returns True if the series is now a favorite."""
+        async with self._pool().acquire() as c:
+            removed = await c.fetchval("DELETE FROM favorites WHERE telegram_id=$1 AND series_id=$2 RETURNING 1", telegram_id, series_id)
+            if removed:
+                return False
+            await c.execute("INSERT INTO favorites(telegram_id,series_id) VALUES($1,$2) ON CONFLICT DO NOTHING", telegram_id, series_id)
+            return True
+
+    async def favorite_page(self, telegram_id: int, page: int, page_size: int):
+        async with self._pool().acquire() as c:
+            rows = await c.fetch(f"""SELECT {LIST_COLS} FROM series JOIN favorites f ON f.series_id = series.id AND f.telegram_id = $1
+                WHERE series.visible ORDER BY f.created_at DESC LIMIT $2 OFFSET $3""", telegram_id, page_size, page * page_size)
+            total = await c.fetchval("SELECT COUNT(*) FROM favorites f JOIN series ON series.id = f.series_id WHERE f.telegram_id=$1 AND series.visible", telegram_id)
+        return rows, total
+
+    async def followers(self, series_id: int) -> list[int]:
+        """Members who saved this series and can still be messaged."""
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("""SELECT f.telegram_id FROM favorites f JOIN members m ON m.telegram_id = f.telegram_id
+                WHERE f.series_id=$1 AND m.account_status <> 'blocked' AND NOT m.bot_blocked AND m.notify""", series_id)
+        return [r["telegram_id"] for r in rows]
+
+    async def log_view(self, telegram_id: int, series_id: int) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("INSERT INTO series_views(telegram_id,series_id) VALUES($1,$2)", telegram_id, series_id)
+
+    async def recent_series(self, telegram_id: int, limit: int = 8):
+        async with self._pool().acquire() as c:
+            return await c.fetch(f"""SELECT {LIST_COLS} FROM series
+                JOIN (SELECT series_id, MAX(viewed_at) AS last_view FROM series_views WHERE telegram_id=$1 GROUP BY series_id) v
+                ON v.series_id = series.id WHERE series.visible ORDER BY v.last_view DESC LIMIT $2""", telegram_id, limit)
+
+    async def log_search(self, telegram_id: int, query: str, results: int) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("INSERT INTO search_log(telegram_id,query,results) VALUES($1,$2,$3)", telegram_id, query[:80], results)
+
+    async def prune_logs(self) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("DELETE FROM series_views WHERE viewed_at < NOW() - INTERVAL '90 days'")
+            await c.execute("DELETE FROM search_log WHERE created_at < NOW() - INTERVAL '90 days'")
+
+    # ---- problem reports ---------------------------------------------------
+    async def create_report(self, telegram_id: int, series_id: int, title: str, reason: str) -> int | None:
+        """Returns the new report id, or None if this member already has an open report for the series."""
+        async with self._pool().acquire() as c:
+            if await c.fetchval("SELECT id FROM reports WHERE telegram_id=$1 AND series_id=$2 AND status='open'", telegram_id, series_id):
+                return None
+            return await c.fetchval("INSERT INTO reports(telegram_id,series_id,series_title,reason) VALUES($1,$2,$3,$4) RETURNING id",
+                                    telegram_id, series_id, title, reason)
+
+    async def reports_page(self, page: int, page_size: int):
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("SELECT * FROM reports WHERE status='open' ORDER BY created_at LIMIT $1 OFFSET $2", page_size, page * page_size)
+            total = await c.fetchval("SELECT COUNT(*) FROM reports WHERE status='open'")
+        return rows, total
+
+    async def get_report(self, report_id: int):
+        async with self._pool().acquire() as c:
+            return await c.fetchrow("SELECT * FROM reports WHERE id=$1", report_id)
+
+    async def resolve_report(self, report_id: int) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("UPDATE reports SET status='resolved', resolved_at=NOW() WHERE id=$1", report_id)
+
+    # ---- members -----------------------------------------------------------
+    async def find_member(self, query: str):
+        q = query.strip().lstrip("@")
+        async with self._pool().acquire() as c:
+            if q.isdigit():
+                return await c.fetchrow("SELECT * FROM members WHERE telegram_id=$1", int(q))
+            return await c.fetchrow("SELECT * FROM members WHERE LOWER(username)=LOWER($1)", q)
+
+    async def set_member_field(self, telegram_id: int, field: str, value: Any) -> None:
+        if field not in {"account_status", "notes", "notify", "bot_blocked"}:
+            raise ValueError("Unsupported member field")
+        async with self._pool().acquire() as c:
+            await c.execute(f"UPDATE members SET {field}=$2 WHERE telegram_id=$1", telegram_id, value)
+
+    async def reachable_members(self) -> list[int]:
+        """Everyone an announcement may be sent to (not blocked, has not blocked the bot, notifications on)."""
+        async with self._pool().acquire() as c:
+            rows = await c.fetch("SELECT telegram_id FROM members WHERE account_status <> 'blocked' AND NOT bot_blocked AND notify")
+        return [r["telegram_id"] for r in rows]
+
+    async def entitlements_of(self, telegram_id: int):
+        async with self._pool().acquire() as c:
+            return await c.fetch("SELECT id,entitlement_type,entitlement_key FROM entitlements WHERE telegram_id=$1 AND revoked_at IS NULL ORDER BY id", telegram_id)
+
+    async def owners_candidates(self):
+        """Active entitlements of members who can still be messaged: used to find who owns a series."""
+        async with self._pool().acquire() as c:
+            return await c.fetch("""SELECT e.telegram_id, e.entitlement_type, e.entitlement_key FROM entitlements e
+                JOIN members m ON m.telegram_id = e.telegram_id
+                WHERE e.revoked_at IS NULL AND m.account_status <> 'blocked' AND NOT m.bot_blocked AND m.notify""")
+
+    async def grant_entitlement(self, telegram_id: int, kind: str, key: str) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("""INSERT INTO entitlements(telegram_id,entitlement_type,entitlement_key) VALUES($1,$2,$3)
+                ON CONFLICT(telegram_id,entitlement_type,entitlement_key) DO UPDATE SET revoked_at=NULL, granted_at=NOW()""",
+                            telegram_id, kind, key)
+
+    async def revoke_entitlement(self, entitlement_id: int) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("UPDATE entitlements SET revoked_at=NOW() WHERE id=$1", entitlement_id)
+
+    # ---- statistics and broadcasts ------------------------------------------
+    async def stats(self) -> dict[str, Any]:
+        async with self._pool().acquire() as c:
+            m = await c.fetchrow("""SELECT COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE NOT bot_blocked AND account_status <> 'blocked') AS reachable,
+                COUNT(*) FILTER (WHERE joined_at > NOW() - INTERVAL '7 days') AS new7,
+                COUNT(*) FILTER (WHERE joined_at > NOW() - INTERVAL '30 days') AS new30,
+                COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '7 days') AS active7,
+                COUNT(*) FILTER (WHERE NOT notify) AS muted,
+                COUNT(*) FILTER (WHERE account_status = 'blocked') AS blocked,
+                COUNT(*) FILTER (WHERE account_status = 'restricted') AS restricted
+                FROM members""")
+            top = await c.fetch("""SELECT s.title, COUNT(*) AS n FROM series_views v JOIN series s ON s.id = v.series_id
+                WHERE v.viewed_at > NOW() - INTERVAL '30 days' GROUP BY s.id, s.title ORDER BY n DESC, s.title LIMIT 5""")
+            nores = await c.fetch("""SELECT LOWER(query) AS q, COUNT(*) AS n FROM search_log
+                WHERE results = 0 AND created_at > NOW() - INTERVAL '30 days' GROUP BY LOWER(query) ORDER BY n DESC, q LIMIT 5""")
+            favorites = await c.fetchval("SELECT COUNT(*) FROM favorites")
+            reports = await c.fetchval("SELECT COUNT(*) FROM reports WHERE status='open'")
+            last_bc = await c.fetchrow("SELECT sent, failed, created_at FROM broadcasts ORDER BY id DESC LIMIT 1")
+        return {"members": dict(m), "top": [dict(r) for r in top], "nores": [dict(r) for r in nores],
+                "favorites": favorites, "reports": reports, "last_broadcast": dict(last_bc) if last_bc else None}
+
+    async def log_broadcast(self, created_by: int, text: str, photo: str | None, audience: str, sent: int, failed: int) -> None:
+        async with self._pool().acquire() as c:
+            await c.execute("INSERT INTO broadcasts(created_by,text,photo_file_id,audience,sent,failed) VALUES($1,$2,$3,$4,$5,$6)",
+                            created_by, text[:4000], photo, audience, sent, failed)
 
     # ---- all-package series, free/paid seasons, settings -----------------
     async def all_package_series(self):
@@ -258,7 +545,7 @@ class Database:
     async def export_data(self) -> dict[str, Any]:
         async with self._pool().acquire() as c:
             data = {}
-            for table in ("members", "series", "seasons", "purchases", "entitlements"):
+            for table in ("members", "series", "seasons", "purchases", "entitlements", "packages", "package_series", "favorites"):
                 rows = await c.fetch(f"SELECT * FROM {table}")
                 data[table] = [dict(r) for r in rows]
             return json.loads(json.dumps(data, default=lambda x: x.isoformat() if isinstance(x, datetime) else x))
@@ -275,19 +562,28 @@ class Database:
                         raise ValueError(f"Invalid {table} section")
                 # Parent rows first; existing primary keys are retained and records are merged.
                 for row in data["members"]:
-                    await c.execute("""INSERT INTO members(telegram_id,username,first_name,last_name,language_code,joined_at,last_seen_at,channel_verified,channel_verified_at,account_status,notes)
-                    VALUES($1,$2,$3,$4,$5,COALESCE($6,NOW()),COALESCE($7,NOW()),$8,$9,$10,$11) ON CONFLICT(telegram_id) DO UPDATE SET
+                    await c.execute("""INSERT INTO members(telegram_id,username,first_name,last_name,language_code,joined_at,last_seen_at,channel_verified,channel_verified_at,account_status,notes,notify)
+                    VALUES($1,$2,$3,$4,$5,COALESCE($6,NOW()),COALESCE($7,NOW()),$8,$9,$10,$11,$12) ON CONFLICT(telegram_id) DO UPDATE SET
                     username=EXCLUDED.username,first_name=EXCLUDED.first_name,last_name=EXCLUDED.last_name,
                     language_code=EXCLUDED.language_code,channel_verified=EXCLUDED.channel_verified,
-                    account_status=EXCLUDED.account_status,notes=EXCLUDED.notes""",
-                    row["telegram_id"],row.get("username"),row.get("first_name", ""),row.get("last_name", ""),row.get("language_code"),_dt(row.get("joined_at")),_dt(row.get("last_seen_at")),row.get("channel_verified",False),_dt(row.get("channel_verified_at")),row.get("account_status","active"),row.get("notes",""))
+                    account_status=EXCLUDED.account_status,notes=EXCLUDED.notes,notify=EXCLUDED.notify""",
+                    row["telegram_id"],row.get("username"),row.get("first_name", ""),row.get("last_name", ""),row.get("language_code"),_dt(row.get("joined_at")),_dt(row.get("last_seen_at")),row.get("channel_verified",False),_dt(row.get("channel_verified_at")),row.get("account_status","active"),row.get("notes",""),bool(row.get("notify",True)))
                 for row in data["series"]:
                     await c.execute("""INSERT INTO series(id,title,description,cover_file_id,availability,visible,sort_order,created_at,updated_at,all_packages)
                     VALUES($1,$2,$3,$4,$5,$6,$7,COALESCE($8,NOW()),COALESCE($9,NOW()),$10) ON CONFLICT(id) DO UPDATE SET title=EXCLUDED.title,description=EXCLUDED.description,cover_file_id=EXCLUDED.cover_file_id,availability=EXCLUDED.availability,visible=EXCLUDED.visible,sort_order=EXCLUDED.sort_order,all_packages=EXCLUDED.all_packages,updated_at=NOW()""",
                     row["id"],row["title"],row.get("description",""),row.get("cover_file_id"),row.get("availability","updating"),row.get("visible",True),row.get("sort_order",1000),_dt(row.get("created_at")),_dt(row.get("updated_at")),bool(row.get("all_packages",False)))
                 for row in data["seasons"]:
-                    await c.execute("""INSERT INTO seasons(id,series_id,season_name,description,sort_order,access,watch_url) VALUES($1,$2,$3,$4,$5,$6,$7)
-                    ON CONFLICT(id) DO UPDATE SET series_id=EXCLUDED.series_id,season_name=EXCLUDED.season_name,description=EXCLUDED.description,sort_order=EXCLUDED.sort_order,access=EXCLUDED.access,watch_url=EXCLUDED.watch_url""", row["id"],row["series_id"],row["season_name"],row.get("description",""),row.get("sort_order",1000),row.get("access") if row.get("access") in ("free","paid") else "paid",row.get("watch_url"))
+                    await c.execute("""INSERT INTO seasons(id,series_id,season_name,description,sort_order,access,watch_url,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+                    ON CONFLICT(id) DO UPDATE SET series_id=EXCLUDED.series_id,season_name=EXCLUDED.season_name,description=EXCLUDED.description,sort_order=EXCLUDED.sort_order,access=EXCLUDED.access,watch_url=EXCLUDED.watch_url,created_at=EXCLUDED.created_at""", row["id"],row["series_id"],row["season_name"],row.get("description",""),row.get("sort_order",1000),row.get("access") if row.get("access") in ("free","paid") else "paid",row.get("watch_url"),_dt(row.get("created_at")))
+                for row in data.get("packages", []):
+                    await c.execute("""INSERT INTO packages(code,name,price_mmk,description,sort_order,visible) VALUES($1,$2,$3,$4,$5,$6)
+                    ON CONFLICT(code) DO UPDATE SET name=EXCLUDED.name,price_mmk=EXCLUDED.price_mmk,description=EXCLUDED.description,sort_order=EXCLUDED.sort_order,visible=EXCLUDED.visible""",
+                    row["code"],row.get("name",row["code"].upper()),int(row.get("price_mmk",0)),row.get("description",""),row.get("sort_order",100),bool(row.get("visible",True)))
+                for row in data.get("package_series", []):
+                    await c.execute("INSERT INTO package_series(package_code,series_id) VALUES($1,$2) ON CONFLICT DO NOTHING", row["package_code"], row["series_id"])
+                for row in data.get("favorites", []):
+                    await c.execute("INSERT INTO favorites(telegram_id,series_id,created_at) VALUES($1,$2,COALESCE($3,NOW())) ON CONFLICT DO NOTHING",
+                                    row["telegram_id"], row["series_id"], _dt(row.get("created_at")))
                 for row in data["purchases"]:
                     await c.execute("""INSERT INTO purchases(id,telegram_id,package_code,amount_mmk,payment_method,payment_reference,status,created_at,reviewed_at,reviewed_by,note)
                     VALUES($1,$2,$3,$4,$5,$6,$7,COALESCE($8,NOW()),$9,$10,$11) ON CONFLICT(id) DO NOTHING""", row["id"],row["telegram_id"],row["package_code"],row["amount_mmk"],row.get("payment_method","manual"),row.get("payment_reference"),row.get("status","pending"),_dt(row.get("created_at")),_dt(row.get("reviewed_at")),row.get("reviewed_by"),row.get("note",""))
