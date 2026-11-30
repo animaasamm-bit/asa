@@ -65,6 +65,9 @@ BTN_REPORT = "ပြဿနာ တင်ပြရန်"
 BTN_NOTIFY_ON = "အသိပေးချက် · ဖွင့်ထားသည်"
 BTN_NOTIFY_OFF = "အသိပေးချက် · ပိတ်ထားသည်"
 BTN_OPEN_SERIES = "Series ကို ကြည့်ရန်"
+BTN_FILTER_FREE = "အခမဲ့"
+BTN_FILTER_PAID = "အခပေး"
+BTN_ALL = "အားလုံး"
 
 # ---- short messages ------------------------------------------------------
 VERIFIED = "အတည်ပြုပြီးပါပြီ ✅"
@@ -103,6 +106,7 @@ _PURCHASE_STATUS = {
     "approved": "အတည်ပြုပြီး",
     "rejected": "ငြင်းပယ်ထားသည်",
     "refunded": "ငွေပြန်အမ်းပြီး",
+    "need_info": "အချက်အလက် ထပ်လိုသည်",
 }
 
 
@@ -287,3 +291,115 @@ def account(user_id: int, joined: str, purchases: list[str], access: list[str], 
             f"{LINE}\n{E('packages')} <b>ဝယ်ယူမှု မှတ်တမ်း</b>\n{bought}\n\n"
             f"{E('lock')} <b>ရရှိထားသော Access</b>\n{owned}\n\n"
             f"{E('info')} <b>အသိပေးချက်</b> · {'ဖွင့်ထားသည်' if notify_on else 'ပိတ်ထားသည်'}")
+
+
+# ---- buying (payment submission) ----------------------------------------------
+BTN_BUY = "ဝယ်ယူရန်"
+BTN_BUY_PACKAGE = "ဤ Package ကို ဝယ်ရန်"
+BTN_JOIN_PRIVATE = "Private Channel ဝင်ရန်"
+BTN_SAME_AMOUNT = "ကျသင့်ငွေအတိုင်း"
+BTN_NO_REF = "မရှိပါ"
+BTN_TODAY = "ယနေ့"
+BTN_SUBMIT = "အတည်ပြု၍ ပို့မည်"
+BTN_CANCEL = "ပယ်ဖျက်မည်"
+BTN_REPLY = "Admin ကို ပြန်ဖြေရန်"
+BTN_JOIN_NOW = "ဝင်ရောက်ရန် (၁၀ မိနစ်)"
+
+METHODS = {"kbz": "KBZPay", "wave": "WavePay", "aya": "AYA Pay"}
+
+INVALID_AMOUNT = "ပမာဏကို ဂဏန်းဖြင့်သာ ရိုက်ထည့်ပါ (ဥပမာ 25000)။"
+INVALID_DATE = "ရက်စွဲကို 2026-11-30 ပုံစံဖြင့် ရိုက်ထည့်ပါ။"
+NEED_PHOTO = "Receipt ကို ဓာတ်ပုံအဖြစ် ပို့ပေးပါ။"
+TOO_MANY = "စောင့်ဆိုင်းနေသော ငွေပေးချေမှု များနေပါသည်။ Admin စစ်ဆေးပြီးမှ ထပ်မံတင်ပါ။"
+ALREADY_OWNED = "ဤအရာကို သင့်တွင် ရှိပြီးသားဖြစ်ပါသည်။"
+NOTHING_TO_BUY = "ဤ Series ကို အခမဲ့ ကြည့်ရှုနိုင်သည် သို့မဟုတ် ဝယ်ယူ၍ မရသေးပါ။"
+STEP_EXPIRED = "ဤအဆင့် သက်တမ်းကုန်သွားပါပြီ။ ထပ်မံစတင်ပါ။"
+NO_PAYMENT_INFO = "ငွေပေးချေရန် အချက်အလက်ကို မကြာမီ ထည့်သွင်းပါမည်။ Admin ကို ဆက်သွယ်ပါ။"
+CANCELLED = "ပယ်ဖျက်လိုက်ပါပြီ။"
+NO_CHANNEL = "Private Channel ကို မကြာမီ ထည့်သွင်းပါမည်။ Admin ကို ဆက်သွယ်ပါ။"
+CHANNEL_ERROR = "လင့်ခ် ဖန်တီး၍ မရပါ။ Admin ကို ဆက်သွယ်ပါ။"
+ASK_REFERENCE = ("ငွေလွှဲ Reference / Transaction နံပါတ်ကို ရိုက်ထည့်ပါ။\n"
+                 "မရှိလျှင် “မရှိပါ” ကို နှိပ်ပါ။")
+ASK_DATE = ("ငွေလွှဲခဲ့သည့် ရက်စွဲကို ရိုက်ထည့်ပါ (ဥပမာ 2026-11-30)။\n"
+            "ယနေ့ဆိုလျှင် “ယနေ့” ကို နှိပ်ပါ။")
+ASK_RECEIPT = "ငွေလွှဲ Receipt ဓာတ်ပုံကို ပို့ပေးပါ။"
+ASK_REPLY = "Admin ၏ မေးခွန်းကို စာသား သို့မဟုတ် ဓာတ်ပုံဖြင့် ဖြေပေးပါ။"
+REPLY_SENT = "ပို့ပြီးပါပြီ။ Admin စစ်ဆေးပါမည်။"
+
+
+def money(n: int) -> str:
+    return f"{n:,} MMK"
+
+
+def buy_options(title_html: str, lines: list[str]) -> str:
+    body = "\n\n".join(lines) if lines else NOTHING_TO_BUY
+    return (f"{head('buy', fancy('BUY') + ' · ' + f'<b>{title_html}</b>')}\n"
+            f"{E('sparkle')} ဝယ်ယူလိုသော Package ကို ရွေးချယ်ပါ။\n\n{body}")
+
+
+def choose_method(what_html: str, price: int, upgrade_note: str = "") -> str:
+    return (f"{head('pay', fancy('PAYMENT'))}\n"
+            f"{E('buy')} <b>{what_html}</b>\n{E('money')} ကျသင့်ငွေ · <b>{money(price)}</b>{upgrade_note}\n\n"
+            "ငွေပေးချေမည့် နည်းလမ်းကို ရွေးချယ်ပါ။")
+
+
+def payment_details(method_name: str, details_html: str, price: int) -> str:
+    return (f"{head('pay', fancy(method_name.upper()))}\n"
+            f"<blockquote>{details_html}</blockquote>\n"
+            f"{E('money')} ပေးချေရန် · <b>{money(price)}</b>\n\n"
+            "ငွေလွှဲပြီးပါက သင်လွှဲခဲ့သော ပမာဏကို ရိုက်ထည့်ပါ။")
+
+
+def confirm_summary(what_html: str, method_name: str, amount: int, reference: str, date: str, expected: int) -> str:
+    warn = f"\n{E('warn')} ကျသင့်ငွေ {money(expected)} နှင့် မတူပါ။ Admin စစ်ဆေးပါမည်။" if amount != expected else ""
+    return (f"{head('receipt', fancy('CONFIRM'))}\n"
+            f"{E('buy')} <b>{what_html}</b>\n"
+            f"{E('pay')} {method_name}\n"
+            f"{E('money')} {money(amount)}{warn}\n"
+            f"{E('id')} Reference · {html.escape(reference or '-', quote=False)}\n"
+            f"{E('calendar')} {date}\n"
+            f"{E('receipt')} Receipt ✓\n\n"
+            "မှန်ကန်ပါက “အတည်ပြု၍ ပို့မည်” ကို နှိပ်ပါ။")
+
+
+def submitted(code: str) -> str:
+    return (f"{head('ok', fancy('RECEIVED'))}\n"
+            f"{E('receipt')} <b>{code}</b>\n"
+            "တင်ပြပြီးပါပြီ။ Admin စစ်ဆေးပြီးပါက အကြောင်းကြားပါမည်။")
+
+
+def payment_line(code: str, what: str, amount: int, status: str) -> str:
+    return f"• {code} · {html.escape(what, quote=False)} · {money(amount)} · {purchase_status(status)}"
+
+
+DEFAULT_THANKS = (
+    "ဝယ်ယူအားပေးမှုအတွက် အထူးကျေးဇူးတင်ပါသည်။ 🙏\n"
+    "{what} ကို ရရှိပြီးဖြစ်ပါသည်။\n\n"
+    "Season အသစ်များ ထပ်တိုးလာလျှင် အလိုအလျောက် ကြည့်ရှုနိုင်ပါမည်။\n"
+    "ပြဿနာရှိပါက Series ကတ်ရှိ “ပြဿနာ တင်ပြရန်” ကို နှိပ်ပါ။"
+)
+
+
+def thanks_message(letter_html: str) -> str:
+    return f"{head('sparkle', fancy('THANK YOU'))}\n{letter_html}"
+
+
+def rejected_message(code: str, reason_html: str) -> str:
+    text = f"{head('warn', fancy('PAYMENT'))}\n{E('receipt')} <b>{code}</b>\nငွေပေးချေမှုကို အတည်မပြုနိုင်ပါ။"
+    if reason_html:
+        text += f"\n<blockquote>{reason_html}</blockquote>"
+    return text + "\nမေးမြန်းလိုပါက Admin ကို ဆက်သွယ်ပါ။"
+
+
+def need_info_message(code: str, question_html: str) -> str:
+    return (f"{head('info', fancy('MORE INFO'))}\n{E('receipt')} <b>{code}</b>\n"
+            f"<blockquote>{question_html}</blockquote>\nအောက်ပါခလုတ်ကို နှိပ်၍ ဖြေပေးပါ။")
+
+
+STEP_HINT = "ခလုတ်များကို အသုံးပြုပါ သို့မဟုတ် တောင်းဆိုထားသော အချက်ကို ပို့ပေးပါ။"
+
+
+def private_channel(title_html: str) -> str:
+    return (f"{head('lock', fancy('PRIVATE CHANNEL'))}\n<b>{title_html}</b>\n"
+            f"{E('channel')} အောက်ပါခလုတ်ဖြင့် ၁၀ မိနစ်အတွင်း ဝင်ရောက်ပါ။\n"
+            "ဤလင့်ခ်ကို သင့်အတွက်သာ အသုံးပြုနိုင်ပါသည်။")
