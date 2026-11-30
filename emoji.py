@@ -69,6 +69,11 @@ ROLES: dict[str, tuple[str, ...]] = {
     "stats": ("📊", "📈"),
     "members": ("👥", "👤"),
     "maint": ("🚧", "🛠"),
+    "buy": ("🛒", "💳"),
+    "pay": ("💳", "💰"),
+    "money": ("💵", "💰"),
+    "receipt": ("🧾", "📄"),
+    "channel": ("📢", "📣"),
 }
 
 # While True, everything renders with normal emoji only (used as an automatic fallback).
