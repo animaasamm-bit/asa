@@ -55,6 +55,16 @@ BTN_JOIN = "Channel Join ရန်"
 BTN_VERIFY = "စစ်ဆေးမည်"
 BTN_CONTACT = "Admin ကို ဆက်သွယ်ရန်"
 BTN_WATCH_FREE = "အခမဲ့ Season ကြည့်ရန်"
+BTN_WATCH = "ကြည့်ရှုရန်"
+BTN_NEW = "အသစ်များ"
+BTN_FAV = "သိမ်းထားသည်များ"
+BTN_RECENT = "မကြာသေးမီ ကြည့်ခဲ့သည်များ"
+BTN_FAV_ADD = "သိမ်းဆည်းမည်"
+BTN_FAV_DEL = "သိမ်းထားပြီး ✓"
+BTN_REPORT = "ပြဿနာ တင်ပြရန်"
+BTN_NOTIFY_ON = "အသိပေးချက် · ဖွင့်ထားသည်"
+BTN_NOTIFY_OFF = "အသိပေးချက် · ပိတ်ထားသည်"
+BTN_OPEN_SERIES = "Series ကို ကြည့်ရန်"
 
 # ---- short messages ------------------------------------------------------
 VERIFIED = "အတည်ပြုပြီးပါပြီ ✅"
@@ -70,6 +80,23 @@ NO_FREE_LINK = "ဤ Season အတွက် လင့်ခ်ကို မကြ
 
 FREE = "အခမဲ့"
 PAID = "အခပေး"
+UNLOCKED = "သင့်တွင် ရှိသည်"
+
+MAINTENANCE = "Bot ကို ပြင်ဆင်နေပါသည်။ ခဏနေမှ ပြန်လည်ကြိုးစားပါ။"
+FAV_ADDED = "သိမ်းဆည်းပြီးပါပြီ။ Season အသစ်ထည့်သွင်းလျှင် အကြောင်းကြားပါမည်။"
+FAV_REMOVED = "သိမ်းထားသည်မှ ဖယ်ရှားပြီးပါပြီ။"
+NOTIFY_NOW_ON = "အသိပေးချက်များကို ဖွင့်လိုက်ပါပြီ။"
+NOTIFY_NOW_OFF = "အသိပေးချက်များကို ပိတ်လိုက်ပါပြီ။"
+REPORT_THANKS = "တင်ပြပြီးပါပြီ။ ကျေးဇူးတင်ပါသည်။ စစ်ဆေးပြီး ပြင်ဆင်ပေးပါမည်။"
+REPORT_DUPLICATE = "ဤ Series ကို ယခင်က တင်ပြပြီးဖြစ်ပြီး စစ်ဆေးနေပါသည်။"
+REPORT_REASONS = {
+    "link": "လင့်ခ် အလုပ်မလုပ်ပါ",
+    "wrong": "အပိုင်း / ဇာတ်လမ်း မှားနေသည်",
+    "other": "အခြား ပြဿနာ",
+}
+NO_NEW = "အသစ်ထည့်သွင်းထားသော Series မရှိသေးပါ။"
+NO_FAV = "သိမ်းထားသော Series မရှိသေးပါ။\nSeries ကတ်တွင် “သိမ်းဆည်းမည်” ကို နှိပ်ပါ။"
+NO_RECENT = "မကြာသေးမီက ကြည့်ခဲ့သော Series မရှိသေးပါ။"
 
 _PURCHASE_STATUS = {
     "pending": "စောင့်ဆိုင်းဆဲ",
@@ -133,11 +160,14 @@ def search_results(total: int, query_html: str) -> str:
 
 
 def series_card(title_html: str, desc_html: str, availability: str, all_packages: bool,
-                free_names: list[str], whole_free: bool, season_lines: list[str]) -> str:
+                free_names: list[str], whole_free: bool, season_lines: list[str],
+                owned: bool = False, pkg_names: list[str] | None = None) -> str:
     parts = [head("series", f"<b>{title_html}</b>")]
     if desc_html:
         parts.append(f"<blockquote>{desc_html}</blockquote>")
     info = []
+    if owned:
+        info.append(f"{E('ok')} <b>ဤ Series ကို ပိုင်ဆိုင်ထားသည်</b>")
     if all_packages:
         chips = " · ".join(fancy(t.upper()) for t in TIERS)
         info.append(f"{E('all')} <b>Package အားလုံးတွင် ပါဝင်သည်</b>\n{DOT} {chips}")
@@ -145,6 +175,8 @@ def series_card(title_html: str, desc_html: str, availability: str, all_packages
         info.append(f"{E('new')} <b>အဆင့်</b> · ပြင်ဆင်နေဆဲ")
     elif availability != "free":
         info.append(f"{E(availability if availability in TIERS else 'paid')} <b>အဆင့်</b> · {fancy(availability.upper())}")
+    if pkg_names and not all_packages:
+        info.append(f"{E('packages')} <b>Package</b> · " + " · ".join(fancy(n) for n in pkg_names))
     if whole_free:
         info.append(f"{E('free')} <b>Season အားလုံး {FREE}</b>")
     elif free_names:
@@ -156,29 +188,39 @@ def series_card(title_html: str, desc_html: str, availability: str, all_packages
     return "\n\n".join(parts)
 
 
-def season_line(name_html: str, is_free: bool, desc_html: str = "") -> str:
-    icon = E("free") if is_free else E("paid")
-    line = f"{icon} <b>{name_html}</b> · {FREE if is_free else PAID}"
+def season_line(name_html: str, is_free: bool, desc_html: str = "", unlocked: bool = False) -> str:
+    if is_free:
+        icon, label = E("free"), FREE
+    elif unlocked:
+        icon, label = E("ok"), UNLOCKED
+    else:
+        icon, label = E("paid"), PAID
+    line = f"{icon} <b>{name_html}</b> · {label}"
     return f"{line}\n   <i>{desc_html}</i>" if desc_html else line
 
 
-def free_seasons_screen(title_html: str, missing: list[str]) -> str:
-    text = (f"{head('free', fancy('FREE') + ' · ' + f'<b>{title_html}</b>')}\n"
+def free_seasons_screen(title_html: str, missing: list[str], owned: bool = False) -> str:
+    title = (fancy("WATCH") if owned else fancy("FREE")) + " · " + f"<b>{title_html}</b>"
+    text = (f"{head('watch' if owned else 'free', title)}\n"
             f"{E('watch')} ကြည့်လိုသော Season ကို နှိပ်ပါ။")
     if missing:
         text += f"\n\n{E('info')} လင့်ခ် မကြာမီ ထည့်သွင်းမည်: " + ", ".join(missing)
     return text
 
 
-def packages(all_titles: list[str], more: int = 0) -> str:
-    lines = [
-        f"{head('packages', fancy('PACKAGES') + ' · တစ်သက်စာ')}",
-        f"{E('basic')} {fancy('BASIC')} · <b>6,000 MMK</b>\n   {DOT} ရွေးချယ်ထားသော Series ၁ ခု",
-        f"{E('premium')} {fancy('PREMIUM')} · <b>15,000 MMK</b>\n   {DOT} Premium Series များ",
-        f"{E('vip')} {fancy('VIP')} · <b>25,000 MMK</b>\n   {DOT} Premium + Family Guy Season 23 + BoJack Horseman Season အားလုံး",
-        f"{E('vvip')} {fancy('VVIP')} · <b>35,000 MMK</b>\n   {DOT} လက်ရှိနှင့် နောင်ထပ်တိုးမည့် Paid Series အားလုံး",
-    ]
-    text = "\n\n".join(lines)
+def packages(pkgs, counts: dict, all_titles: list[str], more: int = 0) -> str:
+    """pkgs: rows with code, name, price_mmk, description (all editable by the admin)."""
+    blocks = [head("packages", fancy("PACKAGES") + " · တစ်သက်စာ")]
+    for p in pkgs:
+        role = p["code"] if p["code"] in TIERS else "packages"
+        block = f"{E(role)} {fancy(p['name'])} · <b>{p['price_mmk']:,} MMK</b>"
+        if p["description"]:
+            block += f"\n   {DOT} {html.escape(p['description'], quote=False)}"
+        n = counts.get(p["code"], 0)
+        if n:
+            block += f"\n   {DOT} Series {n} ခု ပါဝင်သည်"
+        blocks.append(block)
+    text = "\n\n".join(blocks)
     if all_titles:
         items = "\n".join(f"{DOT} {html.escape(t, quote=False)}" for t in all_titles)
         if more:
@@ -190,11 +232,58 @@ def packages(all_titles: list[str], more: int = 0) -> str:
     return text
 
 
-def account(user_id: int, joined: str, purchases: list[str], access: list[str]) -> str:
+def package_detail(p, total: int) -> str:
+    role = p["code"] if p["code"] in TIERS else "packages"
+    text = head(role, f"{fancy(p['name'])} · <b>{p['price_mmk']:,} MMK</b>")
+    if p["description"]:
+        text += f"\n<blockquote>{html.escape(p['description'], quote=False)}</blockquote>"
+    if total:
+        text += f"\n{E('catalog')} <b>ပါဝင်သော Series</b> · {total} ခု\n{E('sparkle')} ကြည့်လိုသော Series ကို ရွေးချယ်ပါ။"
+    else:
+        text += "\n\nဤ Package အတွက် Series များကို မကြာမီ ထည့်သွင်းပါမည်။"
+    return text
+
+
+def new_shelf(total: int) -> str:
+    if not total:
+        return f"{head('new', fancy('NEW'))}\n{NO_NEW}"
+    return (f"{head('new', fancy('NEW') + f' · {total} ခု')}\n"
+            f"{E('sparkle')} မကြာသေးမီက ထည့်သွင်းထားသော Series နှင့် Season များ")
+
+
+def favorites_screen(total: int) -> str:
+    if not total:
+        return f"{head('star', fancy('SAVED'))}\n{NO_FAV}"
+    return f"{head('star', fancy('SAVED') + f' · {total} ခု')}\n{E('sparkle')} သင်သိမ်းထားသော Series များ"
+
+
+def recent_screen(total: int) -> str:
+    if not total:
+        return f"{head('calendar', fancy('RECENT'))}\n{NO_RECENT}"
+    return f"{head('calendar', fancy('RECENT'))}\n{E('sparkle')} မကြာသေးမီ ကြည့်ခဲ့သော Series များ"
+
+
+def report_menu(title_html: str) -> str:
+    return (f"{head('warn', fancy('REPORT'))}\n<b>{title_html}</b>\n"
+            "ပြဿနာ အမျိုးအစားကို ရွေးချယ်ပါ။")
+
+
+def new_season_message(title_html: str, season_html: str) -> str:
+    return (f"{head('new', fancy('NEW SEASON'))}\n"
+            f"{E('series')} <b>{title_html}</b>\n"
+            f"{E('sparkle')} {season_html} အသစ် ထည့်သွင်းပြီးပါပြီ။")
+
+
+def report_fixed_message(title_html: str) -> str:
+    return f"{E('ok')} <b>{title_html}</b> — သင်တင်ပြသော ပြဿနာကို ပြင်ဆင်ပြီးပါပြီ။ ကျေးဇူးတင်ပါသည်။"
+
+
+def account(user_id: int, joined: str, purchases: list[str], access: list[str], notify_on: bool = True) -> str:
     bought = "\n".join(purchases) if purchases else "မှတ်တမ်း မရှိသေးပါ"
     owned = "\n".join(access) if access else "မရှိသေးပါ"
     return (f"{head('account', fancy('MY ACCOUNT'))}\n"
             f"{E('id')} <b>ID</b> · <code>{user_id}</code>\n"
             f"{E('calendar')} <b>စတင်အသုံးပြုသည့်ရက်</b> · {joined}\n\n"
             f"{LINE}\n{E('packages')} <b>ဝယ်ယူမှု မှတ်တမ်း</b>\n{bought}\n\n"
-            f"{E('lock')} <b>ရရှိထားသော Access</b>\n{owned}")
+            f"{E('lock')} <b>ရရှိထားသော Access</b>\n{owned}\n\n"
+            f"{E('info')} <b>အသိပေးချက်</b> · {'ဖွင့်ထားသည်' if notify_on else 'ပိတ်ထားသည်'}")
